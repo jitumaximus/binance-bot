@@ -1,5 +1,7 @@
 """
-4H RETRACE LONG / 4H RETRACE SHORT - two $100 books on Binance USDT-M perpetuals (28 Nov 2026). PAPER ONLY (refuses
+4H RETRACE LONG / 4H RETRACE SHORT on Binance USDT-M perpetuals (28 Nov 2026). Since 29 Nov 2026 they trade inside the
+shared LONG BOOK / SHORT BOOK ($100 each, with 1H BREAKOUT / 1H BREAKDOWN, breakout1h.py): 15x isolated (SHARED_LEVERAGE),
+one trade per book plus one for an impact-capped entry's leftover (SHARED_MAX_OPEN 2), stop 2%. PAPER ONLY (refuses
 live, like rsi1h.py; the exchange-side STOP_MARKET for live is not wired yet). Started by bot.py when RETRACE_ENABLED=1
 (default) in paper mode on EXCHANGE=binance.
 
@@ -20,7 +22,7 @@ ENTRY     within RETRACE_WINDOW_H (24 h) after that candle closes: when the last
           that could not be entered (no fill within the cap, book full, too small, ...) is retried at most every 60 s
           until it expires (4H_CANCEL "expired"). After a restart, a setup whose mid already traded while it was not
           watched is cancelled (no late entry).
-STOP      RETRACE_STOP_PCT (1.5%) from the entry, fixed (= the shared HARD_STOP_PCT, 1.5%). 1R = 1.5% of the entry.
+STOP      RETRACE_STOP_PCT (2% since 29 Nov 2026, 1.5% before) from the entry, fixed (= HARD_STOP_PCT). 1R = 2%.
           Breakeven at RETRACE_BE_R (2R); from RETRACE_TRAIL_START_R (3R) the stop trails at (floor(best R) - 1) x R.
           No target. Exits at market (paper: checked on 1-minute candles, like the 1H RSI books).
 SIZE      as the other books: free margin x 20 isolated, the price-impact limit, liquidation beyond the stop, up to 3
@@ -39,8 +41,12 @@ import rsi1h as R
 
 log = logging.getLogger("bot")
 IST = ZoneInfo("Asia/Kolkata")
-LONG_BOOK, SHORT_BOOK = "4H RETRACE LONG", "4H RETRACE SHORT"
+# 29 Nov 2026: the strategy trades inside the two shared books (with 1H BREAKOUT / 1H BREAKDOWN, breakout1h.py); the
+# old own books are retired as "4H RETRACE LONG (v2)" / "4H RETRACE SHORT (v2)"
+LONG_BOOK, SHORT_BOOK = "LONG BOOK", "SHORT BOOK"
 BOOKS = (LONG_BOOK, SHORT_BOOK)
+STRATS = {"long": "4H RETRACE LONG", "short": "4H RETRACE SHORT"}
+FULL = "mid traded while the book was full: no late entry"
 P4H, P15M = 14400, 900
 N_AVG = 24
 N_CANDLES = 40                      # 24 for the average + up to 6 setup candles still inside the 24 h window (+ spare)
@@ -48,6 +54,17 @@ N_CANDLES = 40                      # 24 for the average + up to 6 setup candles
 
 def book_of(side):
     return LONG_BOOK if side == "long" else SHORT_BOOK
+
+
+def strat_of(side):
+    return STRATS[side]
+
+
+def shared_cfg(c, f):
+    """The two shared books' rules (29 Nov 2026), for both strategies in them."""
+    c.update(start_balance=f("SHARED_START_BALANCE", 100), leverage=f("SHARED_LEVERAGE", 15),
+             max_open=int(f("SHARED_MAX_OPEN", 2)))     # one trade, plus one for an impact-capped entry's leftover
+    return c
 
 
 def load_cfg(env=None):
@@ -60,13 +77,13 @@ def load_cfg(env=None):
         except (TypeError, ValueError):
             return float(d)
     c.update(enabled=str(e.get("RETRACE_ENABLED", "1")).strip().lower() in ("1", "true", "yes", "on"),
-             start_balance=f("RETRACE_START_BALANCE", 100), big_x=f("RETRACE_BIG_X", 2),
+             big_x=f("RETRACE_BIG_X", 2),
              body_share=f("RETRACE_BODY_SHARE", 0.8), window_h=f("RETRACE_WINDOW_H", 24),
-             stop_pct=f("RETRACE_STOP_PCT", 0.015), entry_cap_pct=f("RETRACE_ENTRY_CAP_PCT", 0.001),
+             stop_pct=f("RETRACE_STOP_PCT", 0.02), entry_cap_pct=f("RETRACE_ENTRY_CAP_PCT", 0.001),
              be_r=f("RETRACE_BE_R", 2), trail_start_r=f("RETRACE_TRAIL_START_R", 3),
              check_delay=f("RETRACE_CHECK_DELAY_SEC", 8), poll_sec=f("RETRACE_POLL_SEC", 3),
              fetch_workers=int(f("RETRACE_FETCH_WORKERS", 4)), retry_sec=f("RETRACE_RETRY_SEC", 60))
-    return c
+    return shared_cfg(c, f)
 
 
 # ---------------- pure rules (unit-tested, also used by the dry run) ----------------
@@ -130,8 +147,8 @@ class Retrace4h:
 
     def startup_line(self):
         c = self.c
-        return (f"\n4H RETRACE LONG / 4H RETRACE SHORT [PAPER]: ON | ${self.b.book(LONG_BOOK)['balance']:.2f} / "
-                f"${self.b.book(SHORT_BOOK)['balance']:.2f} | 4h body > {c['big_x']:g}x the 24-candle average and >= "
+        return (f"\n4H RETRACE LONG (LONG BOOK) / 4H RETRACE SHORT (SHORT BOOK) [PAPER]: ON, {c['leverage']:g}x, "
+                f"max {c['max_open']} trades per book (2nd only for an impact-capped leftover) | 4h body > {c['big_x']:g}x the 24-candle average and >= "
                 f"{c['body_share'] * 100:g}% of the range; entry back at its 50% within {c['window_h']:g}h (cap "
                 f"{c['entry_cap_pct'] * 100:g}% past the mid) | stop {c['stop_pct'] * 100:g}%, 1R = {c['stop_pct'] * 100:g}%"
                 f", BE {c['be_r']:g}R, trail from {c['trail_start_r']:g}R, no target | size as the 1H RSI books")
@@ -154,7 +171,9 @@ class Retrace4h:
                 and R.avail_margin(self.b, book, self.c["min_trade_margin"])[1] is None)
 
     # ---- schedule ----
-    def tick(self, now):
+    def tick(self, now, defer=False):
+        """defer=True: return the price-watch hits as (24h volume, run) for the bot to run together with the other
+        strategy of the shared books, highest volume first (29 Nov 2026); else run them here."""
         bar = int(now) // P4H * P4H
         if bar != self.st["last_bar"] and now >= bar + self.c["check_delay"] and self.job is None:
             prods = self.prods()
@@ -173,9 +192,10 @@ class Retrace4h:
         if self.ready and self.st["armed"] and now - self.last_poll >= self.c["poll_sec"]:
             self.last_poll = now
             try:
-                self.poll(now)
+                return self.poll(now, defer)
             except Exception:  # noqa: BLE001
                 log.exception("4H RETRACE price poll failed")
+        return []
 
     def fetch_all(self, syms, bar):
         """Worker thread: per symbol, the setups among the closed 4h candles whose 24 h window is still open, each
@@ -228,7 +248,7 @@ class Retrace4h:
                 key = f"{sym}|{s['side']}|{s['candle']}"
                 if s["new"]:
                     n_setup += 1
-                    self.b.event("4H_SETUP", book=book_of(s["side"]), side=s["side"], symbol=sym,
+                    self.b.event("4H_SETUP", book=book_of(s["side"]), strategy=strat_of(s["side"]), side=s["side"], symbol=sym,
                                  candle=ist(s["candle"]), open=s["open"], high=s["high"], low=s["low"],
                                  close=s["close"], body_share=round(s["body_share"], 3),
                                  avg_body=round(s["avg_body"], 10), body_x=round(s["body_x"], 2), mid=s["mid"])
@@ -237,7 +257,7 @@ class Retrace4h:
                 if s["touched_at"] is not None:
                     used[key] = s["candle"]
                     why = f"mid traded at {ist(s['touched_at'])} before it was watched: no late entry"
-                    self.b.event("4H_CANCEL", book=book_of(s["side"]), side=s["side"], symbol=sym,
+                    self.b.event("4H_CANCEL", book=book_of(s["side"]), strategy=strat_of(s["side"]), side=s["side"], symbol=sym,
                                  candle=ist(s["candle"]), mid=s["mid"], reason=why)
                     self.candidate({"side": s["side"], "symbol": sym, "cand": {}, "skip_reason": why,
                                     "setup": dict(s, vol24h=None)}, "", now, check="cancel")
@@ -249,7 +269,7 @@ class Retrace4h:
                      "vol24h": (self.prods().get(sym) or {}).get("vol24h"), "next_try": 0}
                 armed[key] = a
                 n_armed += 1
-                self.b.event("4H_ARMED", book=book_of(s["side"]), side=s["side"], symbol=sym, candle=ist(s["candle"]),
+                self.b.event("4H_ARMED", book=book_of(s["side"]), strategy=strat_of(s["side"]), side=s["side"], symbol=sym, candle=ist(s["candle"]),
                              mid=s["mid"], expires=ist(a["expires"]))
         cut = now - 3 * 86400
         self.st["used"] = {k: v for k, v in used.items() if v >= cut}
@@ -264,7 +284,7 @@ class Retrace4h:
         a = self.st["armed"].pop(key, None)
         if a:
             self.st["used"][key] = a["candle"]
-            self.b.event("4H_CANCEL", book=book_of(a["side"]), side=a["side"], symbol=a["symbol"],
+            self.b.event("4H_CANCEL", book=book_of(a["side"]), strategy=strat_of(a["side"]), side=a["side"], symbol=a["symbol"],
                          candle=ist(a["candle"]), mid=a["mid"], reason=why,
                          **({"price": ltp, "distance_pct": round(R.dist_pct(ltp, a["mid"]), 4)} if ltp else {}))
             if sig is None:
@@ -280,47 +300,53 @@ class Retrace4h:
             self.b.save_state()
 
     # ---- live price watch ----
-    def poll(self, now):
+    def poll(self, now, defer=False):
         px = self.b.all_prices()
         hits = []
         for key, a in self.st["armed"].items():
             p = px.get(a["symbol"]) or 0
             if p > 0 and now >= a.get("next_try", 0) and ((p <= a["mid"]) if a["side"] == "long" else (p >= a["mid"])):
                 hits.append((key, a, p))
-        if not hits:
-            return
         hits.sort(key=lambda h: -(h[1].get("vol24h") or 0))          # highest 24h volume first
-        for rank, (key, a, p) in enumerate(hits, 1):
-            band = R.entry_band(a["side"], a["mid"], self.c["entry_cap_pct"], both=True)
-            if self.b.state.get("paused"):
-                self.cancel(key, R.LATE_PAUSED, p, now)
-                continue
-            if not self.has_room(a["side"]):
-                self.cancel(key, R.LATE_FULL, p, now)       # the book is full: never entered later
-                continue
-            if not R.in_band(p, band):
-                self.cancel(key, R.late_cap(p, a["mid"], band), p, now)
-                continue
-            sig = {"side": a["side"], "symbol": a["symbol"], "setup": a, "ltp": p, "cand": {"ltp": p}}
-            try:
-                self.enter(sig, now)
-            except Exception:  # noqa: BLE001
-                log.exception("4H RETRACE entry failed")
-                sig["skip_reason"] = "error"
-            if sig.get("late"):
-                self.cancel(key, sig["late"], p, now, sig=sig)
-                continue
-            if sig.get("taken"):
-                self.st["armed"].pop(key, None)
-                self.st["used"][key] = a["candle"]                       # one entry per setup candle
-            else:
-                a["next_try"] = now + self.c["retry_sec"]
-            self.candidate(sig, rank, now)
-        self.b.save_state()
+        sigs = [(a.get("vol24h") or 0, (lambda key=key, a=a, p=p, rank=rank: self.hit(key, a, p, rank, now)))
+                for rank, (key, a, p) in enumerate(hits, 1)]
+        if defer:
+            return sigs
+        for _, run in sigs:
+            run()
+        if sigs:
+            self.b.save_state()
+        return []
+
+    def hit(self, key, a, p, rank, now):
+        """The mid traded (last price p): enter inside the band, or cancel (no late entry)."""
+        if key not in self.st["armed"]:
+            return
+        band = R.entry_band(a["side"], a["mid"], self.c["entry_cap_pct"], both=True)
+        if self.b.state.get("paused"):
+            return self.cancel(key, R.LATE_PAUSED.replace("level", "mid"), p, now)
+        if not self.has_room(a["side"]):
+            return self.cancel(key, FULL, p, now)            # the book is full: never entered later
+        if not R.in_band(p, band):
+            return self.cancel(key, R.late_cap(p, a["mid"], band), p, now)
+        sig = {"side": a["side"], "symbol": a["symbol"], "setup": a, "ltp": p, "cand": {"ltp": p}}
+        try:
+            self.enter(sig, now)
+        except Exception:  # noqa: BLE001
+            log.exception("4H RETRACE entry failed")
+            sig["skip_reason"] = "error"
+        if sig.get("late"):
+            return self.cancel(key, sig["late"], p, now, sig=sig)
+        if sig.get("taken"):
+            self.st["armed"].pop(key, None)
+            self.st["used"][key] = a["candle"]                       # one entry per setup candle
+        else:
+            a["next_try"] = now + self.c["retry_sec"]
+        self.candidate(sig, rank, now)
 
     def skip(self, sig, reason, short=None):
         sig["skip_reason"] = short or reason
-        self.b.event("4H_SKIP", book=book_of(sig["side"]), side=sig["side"], symbol=sig["symbol"], reason=reason,
+        self.b.event("4H_SKIP", book=book_of(sig["side"]), strategy=strat_of(sig["side"]), side=sig["side"], symbol=sig["symbol"], reason=reason,
                      mid=sig["setup"]["mid"])
 
     def enter(self, sig, now):
@@ -409,7 +435,7 @@ class Retrace4h:
                   f"{info['impact_qty']:g} | liq {liq:g}, loss if stopped ${loss_usd:.2f} = {loss_pct:.1f}% of the book")
         t = {"mode": b.cfg["mode"], "book": BOOK, "side": side, "symbol": sym, "product_id": p["id"],
              "contracts": n, "cv": p["cv"], "tick": tick, "entry": entry, "stop": stop, "tp": None,
-             "signal_close": sig["ltp"], "rsi": None, "strategy": "retrace4h",
+             "signal_close": sig["ltp"], "rsi": None, "strategy": "retrace4h", "strategy_name": strat_of(side),
              "extra": {"detail": detail, "mid": a["mid"], "candle": a["candle"], "cap": cap, "r": r,
                        "last_price": sig["ltp"], "target_qty": info["target_qty"], "impact_qty": info["impact_qty"],
                        "size_binding": info["binding"], "free_margin": round(free, 4)},
@@ -429,8 +455,8 @@ class Retrace4h:
         try:
             a, c = sig["setup"], sig.get("cand") or {}
             row = {"time": datetime.fromtimestamp(now, IST).strftime("%Y-%m-%d %H:%M:%S"), "bot": "binance-bot",
-                   "book": book_of(sig["side"]), "symbol": sig["symbol"], "side": sig["side"].upper(),
-                   "check": check, "taken": "yes" if sig.get("taken") else "no",
+                   "book": book_of(sig["side"]), "strategy": strat_of(sig["side"]), "symbol": sig["symbol"],
+                   "side": sig["side"].upper(), "check": check, "taken": "yes" if sig.get("taken") else "no",
                    "reason": "" if sig.get("taken") else sig.get("skip_reason", ""), "rank": rank,
                    "ltp": c.get("ltp"), "level": a["mid"], "range_low": a["low"], "range_high": a["high"],
                    "candle_open": a["open"], "candle_colour": "green" if a["side"] == "long" else "red",

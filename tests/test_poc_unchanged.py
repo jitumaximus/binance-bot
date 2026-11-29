@@ -31,7 +31,10 @@ HOOKS = {"make_cfg", "book_for", "Bot.__init__", "Bot.enabled_books", "Bot.check
          # no extra slippage on a simulated limit exit; manual / session close sends a pending exit's rest at market
          "Bot.manage_open_trades", "Bot.close_now",
          # parallel 1H RSI trades (26 Nov 2026): open_trades also lists a book's more_trades (POC never has any)
-         "Bot.open_trades"}
+         "Bot.open_trades",
+         # shared books (29 Nov 2026): book_names skips books marked retired_at; the trailing-stop message names the
+         # strategy inside a shared book (tag(t) is the book itself for a POC trade, so POC's text is unchanged)
+         "Bot.book_names", "Bot.apply_trail"}
 ADDED = {"Bot.paused_books", "Bot.poc_pause_step",          # POC_ENABLED=0 pause (24 Nov 2026)
          "Bot.capped_entry", "Bot.exit_exec", "BinanceLiveVenue.__init__", "BinanceLiveVenue.book",
          "BinanceLiveVenue.ioc",                            # entry execution (25 Nov 2026)
@@ -42,15 +45,16 @@ ADDED = {"Bot.paused_books", "Bot.poc_pause_step",          # POC_ENABLED=0 paus
          "usd",                                             # exit slippage vs stop + vs book (26 Nov 2026)
          "Bot.margin_pcts", "pct_text", "stop_text",        # 1H RSI % on margin in /status (27 Nov 2026)
          "Bot.manage_ema20_paper",                          # EMA20 PULLBACK paper exits (28 Nov 2026)
-         "Bot.all_prices"}                                  # one price snapshot for EMA20 / 4H RETRACE (28 Nov 2026)
+         "Bot.all_prices",                                  # one price snapshot for EMA20 / 4H RETRACE (28 Nov 2026)
+         "tag"}                                             # [book · strategy] in Telegram texts (29 Nov 2026)
 POC_FUNCS = ("Bot.tick_poc", "Bot.poc_pending_step", "Bot.poc_filled", "Bot.poc_place_limit", "Bot.poc_cancel",
              "Bot.poc_take_at_poc", "Bot.build_pocs", "Bot.poc_tier1", "Bot.manage_poc_live", "Bot.touch_stop_price",
-             "Bot.set_touch_stop", "Bot.apply_trail", "Bot.apply_be", "Bot.entry_allowed",
+             "Bot.set_touch_stop", "Bot.apply_be", "Bot.entry_allowed",
              "Bot.init_books", "Bot.sweep_retired", "Bot.session_tasks", "Bot.report", "Bot.in_us_session",
              "Bot.manage_open_trade", "Bot.run", "poc_price", "size_trade", "size_by_margin")
 ENV = {"EXCHANGE": "binance", "DRY_RUN": "1", "ENABLE_POC": "1", "ENABLE_SHORT": "0", "ENABLE_LONG": "0",
        "ENABLE_BREAKOUT": "0", "POC_SKIP_US_SESSION": "1", "START_CAPITAL_INR": "11890", "USD_INR_RATE": "85",
-       "RSI1H_ENABLED": "0", "EMA20_ENABLED": "0", "RETRACE_ENABLED": "0"}
+       "RSI1H_ENABLED": "0", "EMA20_ENABLED": "0", "RETRACE_ENABLED": "0", "BO1H_ENABLED": "0"}
 CLEAR = ("ENABLE_BOOKJUMP", "BJ_ENABLED", "POC_ENABLED")
 PROD = {"id": 1, "symbol": "BTCUSDT", "tick": 0.1, "cv": 0.001, "type": "perpetual_futures", "stock_token": False}
 
@@ -155,6 +159,7 @@ class PocUnchanged(unittest.TestCase):
         self.assertEqual(new.pop("enable_rsi1h"), False)
         self.assertEqual(new.pop("enable_ema20"), False)            # EMA20 PULLBACK (28 Nov 2026), off here
         self.assertEqual(new.pop("enable_retrace"), False)          # 4H RETRACE (28 Nov 2026), off here
+        self.assertEqual(new.pop("enable_bo1h"), False)             # 1H BREAKOUT (29 Nov 2026), off here
         self.assertEqual(new.pop("poc_paused"), False)              # POC_ENABLED unset = running
         for k, v in (("entry_slip_cap_pct", 0.001), ("liq_cap_pct", 0.3), ("entry_max_children", 20),
                      ("exit_slip_cap_pct", 0.001), ("exit_guard_r", 0.5), ("exit_max_children", 20)):

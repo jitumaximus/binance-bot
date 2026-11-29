@@ -17,6 +17,7 @@ from tests import test_rsi1h as TR  # noqa: E402
 T0, find_signal = TR.T0, TR.find_signal
 
 FULL = "level traded while the book was full: no late entry"
+FULL_MID = "mid traded while the book was full: no late entry"          # 4H RETRACE wording (29 Nov 2026)
 
 
 def rows(d):
@@ -38,7 +39,7 @@ class Retrace(TX.Live):
 
     def go(self, side, move_pct, full=False):
         bar = self.scan(TX.candles(big=self.LONG if side == "long" else self.SHORT))
-        book = "4H RETRACE LONG" if side == "long" else "4H RETRACE SHORT"
+        book = "LONG BOOK" if side == "long" else "SHORT BOOK"
         if full:
             fill_book(self.b, book)
         past = -1 if side == "long" else 1          # a long comes down to the mid: "past" is below it
@@ -57,12 +58,12 @@ class Retrace(TX.Live):
     def test_long_full_book(self):
         book = self.go("long", 0.0, full=True)
         self.assertEqual(len(self.b.book_trades(book)), 1)          # only the filler
-        self.check_cancel(book, FULL)
+        self.check_cancel(book, FULL_MID)
 
     def test_short_full_book(self):
         book = self.go("short", 0.0, full=True)
         self.assertEqual(len(self.b.book_trades(book)), 1)
-        self.check_cancel(book, FULL)
+        self.check_cancel(book, FULL_MID)
 
     def test_long_005_enters_05_cancels(self):
         book = self.go("long", 0.05)
@@ -83,14 +84,14 @@ class Retrace(TX.Live):
     def test_ltc_example(self):
         """LTC 28 Nov: mid 44.575, bought at 43.99 (1.3% below) 4 s after the book freed up. Now: cancelled."""
         bar = self.scan(TX.candles(big=self.LONG))
-        fill_book(self.b, "4H RETRACE LONG")
+        fill_book(self.b, "LONG BOOK")
         self.fd.px[self.SYM] = 101.0                              # the mid trades while the book is full
         self.poll(bar + 60)
-        self.b.book("4H RETRACE LONG")["open_trade"] = None       # the book frees up ...
+        self.b.book("LONG BOOK")["open_trade"] = None       # the book frees up ...
         self.fd.px[self.SYM] = 101.5 * (1 - 0.013)
         self.poll(bar + 64)                                       # ... and nothing is bought late
-        self.assertEqual(self.b.book_trades("4H RETRACE LONG"), [])
-        self.assertIn(FULL, self.ev("4H_CANCEL")[-1]["reason"])
+        self.assertEqual(self.b.book_trades("LONG BOOK"), [])
+        self.assertIn(FULL_MID, self.ev("4H_CANCEL")[-1]["reason"])
 
 
 # ---------------------------------------------------------------- EMA20: long [trigger, x1.001], short [x0.999, trigger]

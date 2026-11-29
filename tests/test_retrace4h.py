@@ -1,5 +1,5 @@
 """4H RETRACE LONG / SHORT (retrace4h.py): the big-candle rule, then the live flow through the bot with a fake Binance
-client: scan -> armed -> price back at the mid -> capped IOC entry (cap 0.1% past the mid) -> stop 1.5%, BE 2R."""
+client: scan -> armed -> price back at the mid -> capped IOC entry (cap 0.1% past the mid) -> stop 2%, BE 2R (29 Nov 2026: inside the shared LONG / SHORT BOOK, 15x)."""
 import csv
 import os
 import sys
@@ -90,20 +90,21 @@ class Live(unittest.TestCase):
         self.assertEqual(self.ev("4H_ARMED")[-1]["symbol"], self.SYM)
         self.fd.px[self.SYM] = 101.6
         self.poll(bar + 60)
-        self.assertEqual(self.b.book_trades("4H RETRACE LONG"), [])          # not back at the mid yet
+        self.assertEqual(self.b.book_trades("LONG BOOK"), [])          # not back at the mid yet
         self.fd.px[self.SYM] = 101.5
         self.poll(bar + 63)
-        t = self.b.book("4H RETRACE LONG")["open_trade"]
-        self.assertEqual((t["symbol"], t["side"], t["strategy"], t["book"]), (self.SYM, "long", "retrace4h", "4H RETRACE LONG"))
-        self.assertAlmostEqual(t["stop"], t["entry"] * 0.985, delta=0.011)  # 1.5% stop
-        self.assertAlmostEqual(t["risk0"], t["entry"] * 0.015)              # 1R = 1.5% of the entry
+        t = self.b.book("LONG BOOK")["open_trade"]
+        self.assertEqual((t["symbol"], t["side"], t["strategy"], t["book"]), (self.SYM, "long", "retrace4h", "LONG BOOK"))
+        self.assertAlmostEqual(t["stop"], t["entry"] * 0.98, delta=0.011)   # 2% stop (29 Nov)
+        self.assertAlmostEqual(t["risk0"], t["entry"] * 0.02)               # 1R = 2% of the entry
         self.assertEqual((t["be_r"], t["trail_start_r"]), (2, 3))
         self.assertAlmostEqual(t["exec"]["entry_cap"], 101.6)                 # 0.1% past the mid (101.5 x 1.001)
         self.assertNotIn(key, self.x.st["armed"])
-        self.assertIn("ENTERED [4H RETRACE LONG]", self.sent[-1])
+        self.assertIn("ENTERED [LONG BOOK · 4H RETRACE LONG]", self.sent[-1])     # book + strategy (29 Nov)
         with open(os.path.join(self.d, "candidates.csv"), newline="") as fh:
             row = list(csv.DictReader(fh))[-1]
-        self.assertEqual((row["book"], row["taken"], row["level"]), ("4H RETRACE LONG", "yes", "101.5"))
+        self.assertEqual((row["book"], row["taken"], row["level"]), ("LONG BOOK", "yes", "101.5"))
+        self.assertEqual((row["strategy"], t["strategy_name"]), ("4H RETRACE LONG", "4H RETRACE LONG"))
         # BE at 2R (not 1R): 1.5R up keeps the stop, 2R moves it to the entry
         e, r = t["entry"], t["risk0"]
         self.fd.m1 = {self.SYM: [{"time": bar + 120, "open": e, "high": e + 1.5 * r, "low": e, "close": e + 1.5 * r, "volume": 1}]}
@@ -118,12 +119,12 @@ class Live(unittest.TestCase):
     def test_short_book_and_separate_margin(self):
         c = candles(big=(103.0, 103.1, 99.9, 100.0))
         bar = self.scan(c)
-        self.b.book("4H RETRACE LONG")["open_trade"] = {"symbol": "XUSDT", "product_id": 99, "side": "long", "margin": 100.0}
+        self.b.book("LONG BOOK")["open_trade"] = {"symbol": "XUSDT", "product_id": 99, "side": "long", "margin": 100.0}
         self.fd.px[self.SYM] = 101.55
         self.poll(bar + 60)
-        t = self.b.book("4H RETRACE SHORT")["open_trade"]
-        self.assertEqual((t["side"], t["book"]), ("short", "4H RETRACE SHORT"))
-        self.assertAlmostEqual(t["stop"], t["entry"] * 1.015, delta=0.011)
+        t = self.b.book("SHORT BOOK")["open_trade"]
+        self.assertEqual((t["side"], t["book"]), ("short", "SHORT BOOK"))
+        self.assertAlmostEqual(t["stop"], t["entry"] * 1.02, delta=0.011)
 
     def test_beyond_cap_is_retried_not_lost(self):
         c = candles(big=(100.0, 103.1, 99.9, 103.0))
@@ -131,14 +132,14 @@ class Live(unittest.TestCase):
         self.fd.px[self.SYM] = 101.5
         self.fd.books = {self.SYM: ([(101.0, 1e9)], [(101.9, 1e9)])}         # ask 101.9 > cap 101.6
         self.poll(bar + 60)
-        self.assertEqual(self.b.book_trades("4H RETRACE LONG"), [])
+        self.assertEqual(self.b.book_trades("LONG BOOK"), [])
         self.assertEqual(self.ev("4H_SKIP")[-1]["reason"][:8], "best ask")
         self.assertEqual(len(self.x.st["armed"]), 1)                         # still armed, retried after 60 s
         del self.fd.books[self.SYM]
         self.poll(bar + 70)
-        self.assertEqual(self.b.book_trades("4H RETRACE LONG"), [])          # retry cool-down
+        self.assertEqual(self.b.book_trades("LONG BOOK"), [])          # retry cool-down
         self.poll(bar + 121)
-        self.assertEqual(len(self.b.book_trades("4H RETRACE LONG")), 1)
+        self.assertEqual(len(self.b.book_trades("LONG BOOK")), 1)
 
     def test_expiry(self):
         c = candles(big=(100.0, 103.1, 99.9, 103.0))
@@ -161,11 +162,11 @@ class Live(unittest.TestCase):
         self.x.st["last_bar"] = BAR0 + 3 * P4               # no new 4h close: no scan, so not ready
         self.x.tick(BAR0 + 3 * P4 + 20)
         self.assertFalse(self.x.ready)
-        self.assertEqual(self.b.book_trades("4H RETRACE LONG"), [])    # stale armed setups are not traded
+        self.assertEqual(self.b.book_trades("LONG BOOK"), [])    # stale armed setups are not traded
         self.x.ready = True
         self.b._all_px = None
         self.x.tick(BAR0 + 3 * P4 + 30)
-        self.assertEqual(len(self.b.book_trades("4H RETRACE LONG")), 1)
+        self.assertEqual(len(self.b.book_trades("LONG BOOK")), 1)
 
     def test_no_setup_no_arm(self):
         self.scan(candles())

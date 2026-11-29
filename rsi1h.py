@@ -80,7 +80,9 @@ CAND_COLS = ["time", "bot", "book", "symbol", "side", "check", "taken", "reason"
              # sizing v2 (26 Nov 2026, binance-bot): free margin x leverage vs the 0.05% price-impact limit (coins)
              "free_margin", "target_qty", "impact_qty", "hard_stop", "liq_price", "loss_pct_if_stopped",
              # EMA20 PULLBACK (28 Nov 2026): EMA20 at arming, 1R as % of the entry (level = trigger, ref_time = alert)
-             "ema20", "r_pct"]
+             "ema20", "r_pct",
+             # shared books (29 Nov 2026): the strategy inside the book (book = LONG BOOK / SHORT BOOK)
+             "strategy"]
 
 
 def load_cfg(env=None):
@@ -103,7 +105,8 @@ def load_cfg(env=None):
         # skip signals whose candle stop is further than this from the entry (RSI1H_MAX_STOP_PCT, percent; 2% since
         # 28 Nov 2026, was MAX_STOP_PCT 3%: the 1.5% hard stop still caps the loss)
         "max_stop": f("RSI1H_MAX_STOP_PCT", 2) / 100.0,
-        "hard_stop": f("HARD_STOP_PCT", 0.015),           # protective stop 1.5% against the entry (3% until 28 Nov 2026)
+        "hard_stop": f("HARD_STOP_PCT", 0.02),            # protective stop 2% against the entry (29 Nov 2026; 1.5% on
+                                                          # 28 Nov, 3% before)
         "mmr": f("RSI1H_MMR", 0.01),                      # maintenance margin rate for the liquidation price
         "book_depth": int(f("RSI1H_BOOK_DEPTH", 50)),     # order-book levels walked (50 = request weight 2)
         "overbought": f("RSI1H_OVERBOUGHT", 70),
@@ -461,7 +464,9 @@ class Rsi1h:
                   # exits: estimated on the live book, the P&L still uses the stop. entry_spread = ask - bid at entry
                   "exit_trigger", "exit_trigger_slip_pct", "exit_trigger_slip_usd", "entry_spread", "entry_spread_pct",
                   # 27 Nov 2026: net P&L as % of the margin the trade used (1H RSI)
-                  "pnl_pct_margin"]
+                  "pnl_pct_margin",
+                  # 29 Nov 2026: the strategy inside a shared book ("strategy" above is the book's name)
+                  "strategy_name"]
 
     def ensure_trades_header(self):
         """trades.csv ends with ...,session,shadow_exit_pnl,setup. Only the header line is touched (older rows simply

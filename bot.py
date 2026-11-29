@@ -107,6 +107,7 @@ from zoneinfo import ZoneInfo
 import requests
 
 import bookjump
+import breakout1h
 import execution
 import ema20
 import retrace4h
@@ -122,7 +123,13 @@ ARM = ARM_TF.upper()
 BOOKS = ((f"{ARM} RSI SHORT", f"{ARM} RSI LONG", "1H BREAKOUT", "1H BREAKDOWN", "POC RETURN") + rsi1h.BOOKS + ema20.BOOKS
          + retrace4h.BOOKS)
 # strategies of the six $100 books (28 Nov 2026): margin %, setup detail in trades.csv / ENTRY, /status lines
-BOOK_STRATS = ("rsi1h", "ema20", "retrace4h")
+BOOK_STRATS = ("rsi1h", "ema20", "retrace4h", "bo1h")
+
+
+def tag(t):
+    """[book] in Telegram texts; shared books (29 Nov 2026) add the strategy: [LONG BOOK · 1H BREAKOUT]."""
+    n = t.get("strategy_name")
+    return f"{t['book']} · {n}" if n and n != t["book"] else t["book"]
 RR = 5.0  # fixed reward-to-risk (1:5). Not configurable on purpose.
 log = logging.getLogger("bot")
 
@@ -228,11 +235,13 @@ def make_cfg():
         # BOOK JUMP / BJ ABSORB (bookjump.py): retired 23 Nov 2026, kept behind BJ_ENABLED (ENABLE_BOOKJUMP is ignored)
         "enable_bookjump": b("BJ_ENABLED", "0"),
         # 1H RSI LONG / 1H RSI SHORT (rsi1h.py): paper mode on Binance only; settings RSI1H_* read by rsi1h.load_cfg
-        "enable_rsi1h": b("RSI1H_ENABLED", "1"),
+        "enable_rsi1h": b("RSI1H_ENABLED", "0"),          # retired 29 Nov 2026 (books kept in state.json)
         # EMA20 PULLBACK (ema20.py, 28 Nov 2026): paper mode on Binance only; settings EMA20_* read by ema20.load_cfg
-        "enable_ema20": b("EMA20_ENABLED", "1"),
+        "enable_ema20": b("EMA20_ENABLED", "0"),          # retired 29 Nov 2026 (books kept in state.json)
         # 4H RETRACE LONG / SHORT (retrace4h.py, 28 Nov 2026): paper on Binance only; settings RETRACE_*
         "enable_retrace": b("RETRACE_ENABLED", "1"),
+        # 1H BREAKOUT / 1H BREAKDOWN (breakout1h.py, 29 Nov 2026): in the shared LONG BOOK / SHORT BOOK with 4H RETRACE
+        "enable_bo1h": b("BO1H_ENABLED", "1"),
         "poc_away_pct": f("POC_AWAY_PCT", 2.0),            # top coins (POC_MAJORS)
         "poc_away_other_pct": f("POC_AWAY_OTHER_PCT", 5.0),  # every other coin (stock/ETF tokens use 2%)
         "poc_majors": lst("POC_MAJORS") or [x + ("USDT" if exchange == "binance" else "USD") for x in
@@ -1118,6 +1127,13 @@ class Bot:
                 cfg["enable_retrace"] = False
             else:
                 self.retrace = retrace4h.Retrace4h(self)
+        self.bo1h, self.bo1h_refused = None, ""     # 1H BREAKOUT / 1H BREAKDOWN (breakout1h.py, shared books)
+        if cfg.get("enable_bo1h"):
+            self.bo1h_refused = rsi1h.refuse_reason(cfg)
+            if self.bo1h_refused:
+                cfg["enable_bo1h"] = False
+            else:
+                self.bo1h = breakout1h.Bo1h(self)
         self.migrate_trades_header()
 
     def migrate_trades_header(self):
@@ -1285,14 +1301,15 @@ class Bot:
         return [n for n, on in zip(BOOKS, (c["enable_short"], c["enable_long"], c["enable_breakout"], c["enable_breakdown"],
                                          c["enable_poc"], c.get("enable_rsi1h"), c.get("enable_rsi1h"),
                                          c.get("enable_ema20"), c.get("enable_ema20"),
-                                         c.get("enable_retrace"), c.get("enable_retrace"))) if on]
+                                         c.get("enable_retrace") or c.get("enable_bo1h"),
+                                         c.get("enable_retrace") or c.get("enable_bo1h"))) if on]
 
     def paused_books(self):
         return ["POC RETURN"] if self.cfg["enable_poc"] and self.cfg["poc_paused"] else []
 
     def book_names(self):
         on = self.enabled_books()
-        return [n for n in BOOKS if n in self.state["books"] and
+        return [n for n in BOOKS if n in self.state["books"] and not self.book(n).get("retired_at") and
                 (n in on or self.book(n)["open_trade"] or abs(self.book(n)["balance"]) > 1e-9)]
 
     def sweep_retired(self):
@@ -2363,7 +2380,7 @@ class Bot:
         execution.exit_steps(pend, venue, t["cv"], t["tick"], book, sleep=time.sleep,
                              max_children=c["exit_max_children"])
         fmt = lambda x: fmt_price(x, t["tick"])  # noqa: E731
-        msg = (f"TRAIL STOP [{t['book']}] {t['symbol']} {tside(t).upper()}: market order would slip "
+        msg = (f"TRAIL STOP [{tag(t)}] {t['symbol']} {tside(t).upper()}: market order would slip "
                + ("more than the visible book holds" if mslip is None else f"{mslip:.3f}%")
                + f" -> limit exit. Floor {fmt(pend['floor'])} (stop {fmt(t['stop'])} - {c['exit_slip_cap_pct'] * 100:g}%); "
                f"filled {pend['qty'] - pend['left']:g}/{pend['qty']:g} in {pend['children']} order(s)")
@@ -2422,7 +2439,7 @@ class Bot:
         t["notional"] = t["contracts"] * t["cv"] * t["entry"]
         self.add_trade(bk, t)
         self.save_state()
-        self.event("ENTRY", book=bk, side=tside(t), symbol=t["symbol"], mode=c["mode"], entry=t["entry"], stop_loss=t["stop"],
+        self.event("ENTRY", book=bk, **({"strategy": t["strategy_name"]} if t.get("strategy_name") else {}), side=tside(t), symbol=t["symbol"], mode=c["mode"], entry=t["entry"], stop_loss=t["stop"],
                    take_profit=t["tp"], contracts=t["contracts"], risk_usd=round(t["risk_usd"], 2),
                    notional_usd=round(t["notional"], 2), rsi_4h=t["rsi"], stop_source=t.get("stop_source"),
                    leverage=t.get("leverage"), margin_usd=round(t.get("margin", 0.0), 2),
@@ -2432,7 +2449,7 @@ class Bot:
         if t.get("strategy") == "retrace4h":
             x = t["extra"]
             self.tg.send(
-                f"{tside(t).upper()} ENTERED [{bk}] [{c['mode']}]\n{t['symbol']}\n"
+                f"{tside(t).upper()} ENTERED [{tag(t)}] [{c['mode']}]\n{t['symbol']}\n"
                 f"Entry: {fmt(t['entry'])} (last price {x['last_price']:g}, 4h mid {x['mid']:g}, cap {x['cap']:g})\n"
                 + (f"{execution.entry_text(t['exec'], fmt)}\n" if t.get("exec") else "") +
                 f"Stop: {fmt(t['stop'])} ({abs(t['stop'] / t['entry'] - 1) * 100:.2f}%, "
@@ -2445,10 +2462,28 @@ class Bot:
                 f"{bk}: {len(self.book_trades(bk))} trade(s) open, free margin ${self.free_margin(bk):.2f}\n"
                 f"{x['detail']}\nNo real order placed (paper mode).")
             return
+        if t.get("strategy") == "bo1h":
+            x = t["extra"]
+            back = "below" if tside(t) == "long" else "above"
+            self.tg.send(
+                f"{tside(t).upper()} ENTERED [{tag(t)}] [{c['mode']}]\n{t['symbol']}\n"
+                f"Entry: {fmt(t['entry'])} (break close {x['level']:g}, last price {x['last_price']:g}, cap {x['cap']:g})\n"
+                + (f"{execution.entry_text(t['exec'], fmt)}\n" if t.get("exec") else "") +
+                f"Stop: a 5m close {back} the middle line {x['mid']:g} or the hard stop {fmt(t['stop'])} "
+                f"({abs(t['stop'] / t['entry'] - 1) * 100:.2f}%, {t['loss_if_stopped_pct']:.1f}% of {bk}'s ${eq:.2f}, "
+                f"fees incl.) | 1R = {x['r']:.6g}\n"
+                f"Target: none - stop to entry at {t['be_r']:g}R, trailing in whole R from {t['trail_start_r']:g}R\n"
+                f"Size: {t['contracts'] * t['cv']:g} (~${t['notional']:.0f} notional), {t['leverage']:g}x isolated, "
+                f"margin ${t['margin']:.2f} | liquidation {fmt(t['liq_price'])}\n"
+                f"Sizing: target {x.get('target_qty', 0):g} (free margin ${x.get('free_margin', 0):.2f} x {t['leverage']:g}), "
+                f"0.05% impact limit {x.get('impact_qty', 0):g} -> {x.get('size_binding', '')} binds\n"
+                f"{bk}: {len(self.book_trades(bk))} trade(s) open, free margin ${self.free_margin(bk):.2f}\n"
+                f"{x['detail']}\nNo real order placed (paper mode).")
+            return
         if t.get("strategy") == "ema20":
             x = t["extra"]
             self.tg.send(
-                f"{tside(t).upper()} ENTERED [{bk}] [{c['mode']}]\n{t['symbol']}\n"
+                f"{tside(t).upper()} ENTERED [{tag(t)}] [{c['mode']}]\n{t['symbol']}\n"
                 f"Entry: {fmt(t['entry'])} (last price {x['last_price']:g}, trigger {x['trigger']:g})\n"
                 + (f"{execution.entry_text(t['exec'], fmt)}\n" if t.get("exec") else "") +
                 f"Stop: a 5m close {'below' if tside(t) == 'long' else 'above'} the pullback "
@@ -2467,7 +2502,7 @@ class Bot:
         if t.get("strategy") == "rsi1h":
             x = t["extra"]
             self.tg.send(
-                f"{tside(t).upper()} ENTERED [{bk}] [{c['mode']}]\n{t['symbol']}\n"
+                f"{tside(t).upper()} ENTERED [{tag(t)}] [{c['mode']}]\n{t['symbol']}\n"
                 f"Entry: {fmt(t['entry'])} (last price {x['last_price']:g})\n"
                 + (f"{execution.entry_text(t['exec'], fmt)}\n" if t.get("exec") else "") +
                 f"Stop-loss: {fmt(t['stop'])} ({'widened to ' + format(self.rsi1h.c['min_stop_pct'], 'g') + '%' if x['stop_widened'] else '1 tick beyond the divergence candle'})\n"
@@ -2486,7 +2521,7 @@ class Bot:
         stop_label = (f"{c['margin_stop_pct']:g}%-of-margin stop" if t.get("stop_source") == "margin"
                       else f"{c['poc_min_stop_pct']:g}% initial stop" if t.get("trail") else "candle stop")
         self.tg.send(
-            f"{tside(t).upper()} ENTERED [{bk}] [{c['mode']}]\n"
+            f"{tside(t).upper()} ENTERED [{tag(t)}] [{c['mode']}]\n"
             f"{t['symbol']}\n"
             f"Entry: {fmt(t['entry'])}\nStop-loss: {fmt(t['stop'])} ({stop_label}"
             + (f"; moves beyond the 15m touch candle when it closes, min {c['poc_min_stop_pct']:g}%)\nTarget: none - stop to entry at 1R, trailing from "
@@ -2724,7 +2759,7 @@ class Bot:
         t["stop"] = round_tick(t["entry"] + sign * (r - 1) * risk0(t), t["tick"], "up" if sign > 0 else "down")
         t["trail_r"], t["be_moved"] = r, True
         self.save_state()
-        self.tg.send(f"TRAILING STOP [{t['book']}] {t['symbol']} {tside(t).upper()}\nReached {r}R: stop moved to "
+        self.tg.send(f"TRAILING STOP [{tag(t)}] {t['symbol']} {tside(t).upper()}\nReached {r}R: stop moved to "
                      f"{fmt_price(t['stop'], t['tick'])} ({r - 1}R locked).")
 
     def apply_be(self, t, ts):
@@ -2736,9 +2771,10 @@ class Bot:
     def notify_be(self, t):
         fmt = lambda x: fmt_price(x, t["tick"])  # noqa: E731
         be_r = t.get("be_r", self.cfg["be_trigger_r"])          # per trade (4H RETRACE: 2R)
-        self.event("BREAKEVEN", side=tside(t), symbol=t["symbol"], new_stop=t["stop"],
+        self.event("BREAKEVEN", **({"book": t["book"], "strategy": t["strategy_name"]} if t.get("strategy_name") else {}),
+                   side=tside(t), symbol=t["symbol"], new_stop=t["stop"],
                    trigger_r=be_r)
-        self.tg.send(f"STOP MOVED TO ENTRY [{t['mode']}]\n{t['symbol']} {tside(t).upper()}\n"
+        self.tg.send(f"STOP MOVED TO ENTRY [{tag(t)}] [{t['mode']}]\n{t['symbol']} {tside(t).upper()}\n"
                      f"Profit reached {be_r:g}R. Stop {fmt(t['orig_stop'])} -> {fmt(t['stop'])} (entry {fmt(t['entry'])}).\n"
                      + (f"Target unchanged at {fmt(t['tp'])}. " if t.get("tp") else "No target: trailing from "
                         f"{self.cfg['trail_start_r']:g}R. ") + "Worst case now is about the fees.")
@@ -2775,7 +2811,7 @@ class Bot:
                 if t.get("strategy") == "rsi1h" and t["mode"] == "PAPER":
                     self.manage_rsi1h_paper(t, now)
                     continue
-                if t.get("strategy") in ("ema20", "retrace4h") and t["mode"] == "PAPER":
+                if t.get("strategy") in ("ema20", "retrace4h", "bo1h") and t["mode"] == "PAPER":
                     self.manage_ema20_paper(t, now)
                     continue
                 self.manage_open_trade(t, now)
@@ -2875,7 +2911,7 @@ class Bot:
         self.save_state()
         fmt = lambda x: fmt_price(x, t["tick"])  # noqa: E731
         xx = self.exit_exec(t, res)
-        self.event("EXIT", book=bk, side=tside(t), symbol=t["symbol"], reason=res["reason"], exit_price=exit_px, entry=t["entry"],
+        self.event("EXIT", book=bk, **({"strategy": t["strategy_name"]} if t.get("strategy_name") else {}), side=tside(t), symbol=t["symbol"], reason=res["reason"], exit_price=exit_px, entry=t["entry"],
                    stop_loss=t["stop"], take_profit=t["tp"], gross_pnl_usd=round(gross, 4),
                    est_fees_usd=round(fees, 4), net_pnl_usd=round(net, 4), r_multiple=round(r_mult, 2),
                    estimated=res["estimated"], **({"execution": xx} if xx else {}))
@@ -2902,8 +2938,9 @@ class Bot:
                                                       "exit_children", "exit_estimated", "exit_type", "exit_trigger",
                                                       "exit_trigger_slip_pct", "exit_trigger_slip_usd")]
                            + [ee.get(k, "") for k in ("entry_spread", "entry_spread_pct")]
-                           + ["" if pnl_pct_m is None else round(pnl_pct_m, 2)])
-                          if self.rsi1h else []))
+                           + ["" if pnl_pct_m is None else round(pnl_pct_m, 2)]
+                           + [t.get("strategy_name") or ""])
+                          if self.rsi1h or t.get("strategy") in BOOK_STRATS else []))
         d = book["day"].get(dk, {})
         m = book["month"].get(mk, {})
         bal_line = (f"{bk} balance: ${book['balance']:.2f} (Rs {self.inr(book['balance']):,.0f})"
@@ -2912,7 +2949,7 @@ class Bot:
             time.sleep(1)  # give the exchange a moment to settle the closed position
             bal_line += self.wallet_line()
         self.tg.send(
-            f"TRADE CLOSED [{bk}] [{t['mode']}] - {res['reason'].replace('_', ' ')}\n"
+            f"TRADE CLOSED [{tag(t)}] [{t['mode']}] - {res['reason'].replace('_', ' ')}\n"
             f"{t['symbol']} {tside(t).upper()} x{n}\n"
             f"Entry {fmt(t['entry'])} -> Exit {fmt(exit_px)}\n"
             f"Stop {fmt(t['stop'])} | Target {fmt(t['tp']) if t.get('tp') else 'none (trailing)'}\n"
@@ -2922,6 +2959,7 @@ class Bot:
             + (f" · {pct_text(pnl_pct_m)}" if pnl_pct_m is not None else "")
             + (f" · price {(exit_px / t['entry'] - 1) * 100:+.2f}%" if t.get("strategy") in BOOK_STRATS else "")
             + (f"\nExit: {t['extra']['ema_exit']}" if res["reason"] in ("EMA_EXIT", "PB_CLOSE") and (t.get("extra") or {}).get("ema_exit") else "")
+            + (f"\nExit: {t['extra']['mid_exit']}" if res["reason"] == "MID_CLOSE" and (t.get("extra") or {}).get("mid_exit") else "")
             + "\n"
             f"Duration: {human_dur(res['ts'] - t['opened_ts'])}\n"
             + (f"{execution.exit_text(xx, fmt)}\n" if xx else "") +
@@ -2976,6 +3014,8 @@ class Bot:
             lines += [""] + self.ema20.status_lines()
         if self.retrace:
             lines += [""] + self.retrace.status_lines()
+        if self.bo1h:
+            lines += [""] + self.bo1h.status_lines()
         if self.bj:
             lines += ["", self.bj.status_text()]
         return "\n".join(x for x in lines if x is not None)
@@ -3191,11 +3231,12 @@ class Bot:
             self.rsi1h.ensure_books()                    # $100 each, before init_books (which would fund from POC)
             self.rsi1h.ensure_trades_header()
             self.rsi1h.ensure_cand_header()
-        for st in (self.ema20, self.retrace):
+        for st in (self.ema20, self.retrace, self.bo1h):
             if st:
                 st.ensure_books()                        # $100 each, never funded from another book
                 if not self.rsi1h:
                     rsi1h.Rsi1h.ensure_trades_header(st)
+                    rsi1h.Rsi1h.ensure_cand_header(st)
         self.init_books()
         self.state["paused_books"] = self.paused_books()        # read by mintoro-api (dashboard shows "paused")
         self.save_state()
@@ -3220,6 +3261,10 @@ class Bot:
             bj_line += self.retrace.startup_line()
         elif self.retrace_refused:
             bj_line += f"\n4H RETRACE books: NOT started - paper mode on Binance only ({self.retrace_refused})."
+        if self.bo1h:
+            bj_line += self.bo1h.startup_line()
+        elif self.bo1h_refused:
+            bj_line += f"\n1H BREAKOUT: NOT started - paper mode on Binance only ({self.bo1h_refused})."
         if os.environ.get("ENABLE_BOOKJUMP", "").strip() == "1" and not c["enable_bookjump"]:
             log.info("ENABLE_BOOKJUMP=1 in .env is ignored: BOOK JUMP is retired (BJ_ENABLED=1 would start it)")
         log.info("Books running: %s%s", ", ".join(self.enabled_books()),
@@ -3275,11 +3320,21 @@ class Bot:
                 self.ema20.tick(now)
             except Exception:  # noqa: BLE001
                 log.exception("EMA20 tick failed")
-        if self.retrace:
+        # shared books (29 Nov 2026): both strategies' signals of this tick run together, highest 24h volume first
+        sigs = []
+        for st, name in ((self.retrace, "4H RETRACE"), (self.bo1h, "1H BREAKOUT")):
+            if st:
+                try:
+                    sigs += st.tick(now, defer=True) or []
+                except Exception:  # noqa: BLE001
+                    log.exception("%s tick failed", name)
+        for _, run in sorted(sigs, key=lambda x: -x[0]):
             try:
-                self.retrace.tick(now)
+                run()
             except Exception:  # noqa: BLE001
-                log.exception("4H RETRACE tick failed")
+                log.exception("shared-book entry failed")
+        if sigs:
+            self.save_state()
         if now - getattr(self, "_last_manage", 0) >= self.cfg["manage_interval"]:
             self._last_manage = now
             self.manage_open_trades(now)
