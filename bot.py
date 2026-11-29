@@ -97,6 +97,7 @@ import os
 import re
 import sys
 import time
+import types
 import zlib
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timedelta
@@ -3234,9 +3235,11 @@ class Bot:
         for st in (self.ema20, self.retrace, self.bo1h):
             if st:
                 st.ensure_books()                        # $100 each, never funded from another book
-                if not self.rsi1h:
-                    rsi1h.Rsi1h.ensure_trades_header(st)
-                    rsi1h.Rsi1h.ensure_cand_header(st)
+        if not self.rsi1h and (self.ema20 or self.retrace or self.bo1h):
+            # 29 Nov 2026: 1H RSI retired; its header helpers only need the bot and the column lists
+            hdr = types.SimpleNamespace(b=self, TRADE_HEAD=rsi1h.Rsi1h.TRADE_HEAD, TRADE_TAIL=rsi1h.Rsi1h.TRADE_TAIL)
+            rsi1h.Rsi1h.ensure_trades_header(hdr)
+            rsi1h.Rsi1h.ensure_cand_header(hdr)
         self.init_books()
         self.state["paused_books"] = self.paused_books()        # read by mintoro-api (dashboard shows "paused")
         self.save_state()

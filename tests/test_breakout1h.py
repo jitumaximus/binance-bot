@@ -238,5 +238,37 @@ class SharedBooks(unittest.TestCase):
         self.assertIn("LONG BOOK", self.b.book_names())
 
 
+class StartupLive(unittest.TestCase):
+    """29 Nov 2026: the bot must start with 1H RSI and EMA20 off (their retired default) and only the shared books on
+    (the first deploy crashed here: the trades.csv header helper was given the 4H RETRACE object)."""
+    def test_starts_with_rsi1h_and_ema20_off(self):
+        import tempfile
+        from unittest import mock
+        import bot
+        env = {"EXCHANGE": "binance", "DRY_RUN": "1", "ENABLE_POC": "0", "ENABLE_SHORT": "0", "ENABLE_LONG": "0",
+               "ENABLE_BREAKOUT": "0", "RSI1H_ENABLED": "0", "EMA20_ENABLED": "0", "RETRACE_ENABLED": "1",
+               "BO1H_ENABLED": "1", "START_CAPITAL_INR": "11890", "USD_INR_RATE": "85"}
+        with mock.patch.dict(os.environ, env):
+            cfg = bot.make_cfg()
+            cfg["data_dir"] = tempfile.mkdtemp()
+            b = bot.Bot(cfg)
+        self.assertIsNone(b.rsi1h)
+        self.assertIsNone(b.ema20)
+        self.assertIsNotNone(b.retrace)
+        self.assertIsNotNone(b.bo1h)
+        b.state["exchange"] = "binance"
+        b.state["books"] = {"EMA20 LONG": dict(b.new_book(80.0), retired_at="2026-11-29T14:10:26+05:30")}
+        sent = []
+        b.tg.send = sent.append
+        b.get_products = lambda force=False: [{"id": 1, "symbol": "BTCUSDT", "tick": 0.1, "cv": 0.001,
+                                               "type": "perpetual_futures", "stock_token": False}]
+        b.startup()
+        self.assertEqual(b.book_names(), ["LONG BOOK", "SHORT BOOK"])
+        self.assertIn("LONG BOOK: $100.00", sent[-1])
+        self.assertIn("1H BREAKOUT (LONG BOOK)", sent[-1])
+        with open(b.trades_file) as fh:
+            self.assertTrue(fh.readline().rstrip().endswith("strategy_name"))
+
+
 if __name__ == "__main__":
     unittest.main()
