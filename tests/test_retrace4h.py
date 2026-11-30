@@ -173,5 +173,92 @@ class Live(unittest.TestCase):
         self.assertEqual(self.x.st["armed"], {})
 
 
+
+class Stop15m(Live):
+    """30 Nov 2026: 2% hard stop until the entry's 15m candle closes, then 1 tick beyond its low / high (max 2%)."""
+    def enter(self, side="long"):
+        big = (100.0, 103.1, 99.9, 103.0) if side == "long" else (103.0, 103.1, 99.9, 100.0)
+        bar = self.scan(candles(big=big))
+        self.fd.px[self.SYM] = 101.5
+        self.poll(bar + 63)
+        t = self.b.book("LONG BOOK" if side == "long" else "SHORT BOOK")["open_trade"]
+        self.assertEqual(t["stop15"], {"close": bar + 900, "done": False})
+        self.assertFalse(t["trail"])
+        self.fd.m1 = {self.SYM: []}
+        return t, bar
+
+    def c15(self, bar, lo, hi):
+        self.fd.c15[self.SYM] = [{"time": bar, "open": 101.5, "high": hi, "low": lo, "close": 101.6, "volume": 1}]
+
+    def test_long_stop_moves_to_the_15m_low(self):
+        t, bar = self.enter()
+        self.assertAlmostEqual(t["stop"], t["entry"] * 0.98, delta=0.011)        # 2% until the 15m close
+        self.c15(bar, 100.50, 101.90)                                             # low 0.99% below the entry
+        self.b.manage_ema20_paper(t, bar + 600)                                   # before the close: unchanged
+        self.assertFalse(t["stop15"]["done"])
+        self.b.manage_ema20_paper(t, bar + 906)
+        self.assertAlmostEqual(t["stop"], 100.49)
+        self.assertEqual((t["stop15"]["why"], t["stop_source"]), ("15m low", "15m"))
+        self.assertAlmostEqual(t["risk0"], t["entry"] - 100.49)                   # 1R = entry -> that stop
+        self.assertTrue(t["trail"])
+        e = self.ev("STOP_SET")[-1]
+        self.assertAlmostEqual(e["stop"], 100.49)
+        self.assertEqual((e["why"], e["candle_low"], e["book"], e["strategy"]), ("15m low", 100.50, "LONG BOOK", "4H RETRACE LONG"))
+        self.assertIn("STOP SET [LONG BOOK · 4H RETRACE LONG]", self.sent[-1])
+        self.assertIn("15m low", self.sent[-1])
+
+    def test_low_further_than_2pct_keeps_the_2pct_stop(self):
+        t, bar = self.enter()
+        two = t["stop"]
+        self.c15(bar, 98.80, 101.90)                                              # low 2.7% below
+        self.b.manage_ema20_paper(t, bar + 906)
+        self.assertEqual((t["stop"], t["stop15"]["why"], t["stop_source"]), (two, "2% cap", "hard"))
+        self.assertAlmostEqual(t["risk0"], t["entry"] - two)
+
+    def test_short_stop_moves_to_the_15m_high(self):
+        t, bar = self.enter("short")
+        self.c15(bar, 101.10, 102.40)                                             # high 0.89% above
+        self.b.manage_ema20_paper(t, bar + 906)
+        self.assertAlmostEqual(t["stop"], 102.41)
+        self.assertEqual(t["stop15"]["why"], "15m high")
+        self.assertEqual(self.ev("STOP_SET")[-1]["strategy"], "4H RETRACE SHORT")
+
+    def test_hard_stop_before_the_15m_close_and_no_be_yet(self):
+        t, bar = self.enter()
+        e = t["entry"]
+        self.fd.m1 = {self.SYM: [
+            {"time": bar + 120, "open": e, "high": e * 1.045, "low": e, "close": e * 1.04, "volume": 1},  # 2.25R of 2%
+        ]}
+        t["last_checked"] = bar + 120
+        self.b.manage_ema20_paper(t, bar + 185)
+        self.assertFalse(t["be_moved"])                                           # no BE before the 15m stop is set
+        self.fd.m1[self.SYM].append({"time": bar + 180, "open": e, "high": e, "low": e * 0.979, "close": e * 0.98, "volume": 1})
+        self.b.manage_ema20_paper(t, bar + 245)
+        self.assertEqual(self.b.book_trades("LONG BOOK"), [])
+        x = [kw for typ, kw in self.events if typ == "EXIT"][-1]
+        self.assertEqual(x["reason"], "HARD_STOP")
+
+    def test_be_at_2r_of_the_15m_stop(self):
+        t, bar = self.enter()
+        self.c15(bar, 100.50, 101.90)
+        self.b.manage_ema20_paper(t, bar + 906)
+        e, r = t["entry"], t["risk0"]
+        self.fd.m1 = {self.SYM: [{"time": bar + 900, "open": e, "high": e + 2.05 * r, "low": e, "close": e + 2 * r, "volume": 1}]}
+        t["last_checked"] = bar + 900
+        self.b.manage_ema20_paper(t, bar + 965)
+        self.assertTrue(t["be_moved"])
+        self.assertAlmostEqual(t["stop"], 101.5, delta=0.011)
+
+    def test_old_trade_without_stop15_is_unchanged(self):
+        t, bar = self.enter()
+        t.pop("stop15")
+        t["trail"] = True
+        old = t["stop"]
+        self.c15(bar, 100.50, 101.90)
+        self.b.manage_ema20_paper(t, bar + 906)
+        self.assertEqual(t["stop"], old)
+        self.assertEqual(self.ev("STOP_SET"), [])
+
+
 if __name__ == "__main__":
     unittest.main()

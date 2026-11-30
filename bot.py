@@ -2838,7 +2838,10 @@ class Bot:
     def manage_ema20_paper(self, t, now):
         """EMA20 and 4H RETRACE paper trades: BE (t["be_r"]), the trail from t["trail_start_r"] and the stop on
         1-minute candles, exits at market (no limit exits). EMA20's 5m-close exits are handled by ema20.py."""
-        res = self.check_exit_by_candles(t, now)
+        if t.get("strategy") == "retrace4h" and self.retrace:
+            res = self.retrace.manage(t, now)                   # 30 Nov 2026: the 15m entry-candle stop
+        else:
+            res = self.check_exit_by_candles(t, now)
         self.save_state()
         if res:
             if res["reason"] == "STOP_LOSS" and t.get("stop_source") == "hard":

@@ -22,7 +22,10 @@ ENTRY     within RETRACE_WINDOW_H (24 h) after that candle closes: when the last
           that could not be entered (no fill within the cap, book full, too small, ...) is retried at most every 60 s
           until it expires (4H_CANCEL "expired"). After a restart, a setup whose mid already traded while it was not
           watched is cancelled (no late entry).
-STOP      RETRACE_STOP_PCT (2% since 29 Nov 2026, 1.5% before) from the entry, fixed (= HARD_STOP_PCT). 1R = 2%.
+STOP      (30 Nov 2026) RETRACE_STOP_PCT (2%) from the entry until the 15m candle (UTC quarter-hour) holding the entry
+          closes; then 1 tick below that candle's low (long) / above its high (short), unless that is further than 2%
+          (then the 2% stop stays). Never further than 2%. 1R = entry -> that stop (fixed at the 15m close). Event
+          STOP_SET. Before 30 Nov: fixed 2% (29 Nov) / 1.5% (28 Nov), 1R = that distance.
           Breakeven at RETRACE_BE_R (2R); from RETRACE_TRAIL_START_R (3R) the stop trails at (floor(best R) - 1) x R.
           No target. Exits at market (paper: checked on 1-minute candles, like the 1H RSI books).
 SIZE      as the other books: free margin x 20 isolated, the price-impact limit, liquidation beyond the stop, up to 3
@@ -48,6 +51,7 @@ BOOKS = (LONG_BOOK, SHORT_BOOK)
 STRATS = {"long": "4H RETRACE LONG", "short": "4H RETRACE SHORT"}
 FULL = "mid traded while the book was full: no late entry"
 P4H, P15M = 14400, 900
+STOP_DELAY = 5                      # seconds after the 15m close before its candle is read
 N_AVG = 24
 N_CANDLES = 40                      # 24 for the average + up to 6 setup candles still inside the 24 h window (+ spare)
 
@@ -440,16 +444,76 @@ class Retrace4h:
                        "last_price": sig["ltp"], "target_qty": info["target_qty"], "impact_qty": info["impact_qty"],
                        "size_binding": info["binding"], "free_margin": round(free, 4)},
              "ob": None, "setup_time": a["candle"], "opened_ts": int(now), "last_checked": int(now),
-             "equity": equity, "protected": None, "stop_source": "candle", "exec": tx["exec"],
+             "equity": equity, "protected": None, "stop_source": "hard", "exec": tx["exec"],   # 2% until the 15m stop
              "leverage": lev, "margin": info["margin"], "hard_stop": stop, "liq_price": liq,
              "loss_if_stopped_usd": round(loss_usd, 4), "loss_if_stopped_pct": round(loss_pct, 2),
-             "trail": True, "trail_r": 0, "stop_set": True, "touch_close": 0, "tc_low": entry, "tc_high": entry,
+             # 30 Nov 2026: 2% hard stop until the 15m candle (UTC quarter-hour) holding the entry closes, then 1 tick
+             # beyond that candle's low / high, never further than 2% (stop_15m below); no BE / trail before that
+             "trail": False, "trail_r": 0, "stop_set": True, "touch_close": 0, "tc_low": entry, "tc_high": entry,
+             "stop15": {"close": (int(now) // P15M + 1) * P15M, "done": False},
              "be_r": c["be_r"], "trail_start_r": c["trail_start_r"]}
         sig["taken"] = True
         R.record_leftover(b.book(BOOK), x["liq_capped"], free, info["margin"], sym, now)
         b.finish_entry(t, info, now)
         t["risk0"] = r                     # 1R = 1.5% of the entry (the stop rounds to the tick)
         b.save_state()
+
+    # ---- the 15m entry-candle stop (30 Nov 2026) ----
+    @staticmethod
+    def stop_from_15m(side, entry, candle, tick, cap_pct):
+        """(stop, why): 1 tick below the 15m candle's low (long) / above its high (short), or the cap_pct (2%) stop
+        when that is further from the entry."""
+        if side == "long":
+            s = R.round_tick(candle["low"] - tick, tick, "down")
+            cap = R.round_tick(entry * (1 - cap_pct), tick, "up")
+            return (s, "15m low") if s >= cap and s < entry else (cap, "2% cap")
+        s = R.round_tick(candle["high"] + tick, tick, "up")
+        cap = R.round_tick(entry * (1 + cap_pct), tick, "down")
+        return (s, "15m high") if s <= cap and s > entry else (cap, "2% cap")
+
+    def manage(self, t, now):
+        """Paper exits of a 4H RETRACE trade (bot.manage_ema20_paper): until the entry's 15m candle closes, the 2% hard
+        stop on 1-minute candles (no BE / trail); then the 15m stop, 1R = entry -> that stop, BE 2R, trail from 3R.
+        Returns the exit (dict) or None. Trades opened before 30 Nov 2026 have no stop15 and keep the fixed 2% stop."""
+        b, st = self.b, t.get("stop15")
+        if not st or st.get("done"):
+            return b.check_exit_by_candles(t, now)
+        if now < st["close"] + STOP_DELAY:
+            return b.check_exit_by_candles(t, now, allow_be=False)
+        res = b.check_exit_by_candles(t, st["close"], allow_be=False)      # the 1-minute candles up to the 15m close
+        if res:
+            return res
+        try:
+            cand = b.data.candles(t["symbol"], "15m", 3, st["close"] + 1)
+        except Exception as ex:  # noqa: BLE001
+            log.warning("4H RETRACE 15m stop %s: %s", t["symbol"], ex)
+            return None
+        c = next((x for x in cand if x["time"] == st["close"] - P15M), None)
+        if c is None:
+            return None                                                   # candle not in yet: next check
+        old = t["stop"]
+        stop, why = self.stop_from_15m(t["side"], t["entry"], c, t["tick"], self.c["stop_pct"])
+        t["stop"] = t["orig_stop"] = stop
+        t["risk0"] = abs(t["entry"] - stop)
+        t["stop_source"] = "15m" if why.startswith("15m") else "hard"
+        t["trail"] = True
+        st.update(done=True, candle=c["time"], high=c["high"], low=c["low"], stop=stop, why=why)
+        if t.get("contracts") and t.get("cv"):
+            t["loss_if_stopped_usd"], t["loss_if_stopped_pct"] = (round(x, 4) for x in R.loss_if_stopped(
+                t["side"], t["contracts"] * t["cv"], t["entry"], stop, b.cfg["fee_pct_per_side"], t.get("equity") or 0))
+        b.save_state()
+        r_pct = t["risk0"] / t["entry"] * 100
+        hm15 = lambda ts: datetime.fromtimestamp(ts, IST).strftime("%H:%M")  # noqa: E731
+        b.event("STOP_SET", book=t["book"], strategy=t.get("strategy_name"), side=t["side"], symbol=t["symbol"],
+                candle=ist(c["time"]), candle_high=c["high"], candle_low=c["low"], old_stop=old, stop=stop, why=why,
+                r_pct=round(r_pct, 3))
+        lvl = f"low {c['low']:g}" if t["side"] == "long" else f"high {c['high']:g}"
+        b.tg.send(f"STOP SET [{t['book']} · {t.get('strategy_name')}] {t['symbol']} {t['side'].upper()} [{t['mode']}]\n"
+                  f"15m entry candle {hm15(c['time'])}-{hm15(c['time'] + P15M)} IST closed, {lvl}: stop {old:g} -> {stop:g} "
+                  f"({r_pct:.2f}% from entry {t['entry']:g}, {why}).\n1R = {t['risk0']:.6g}; stop to entry at "
+                  f"{t.get('be_r', 2):g}R, trailing in whole R from {t.get('trail_start_r', 3):g}R. Loss if stopped "
+                  f"{t.get('loss_if_stopped_pct', 0):.1f}% of {t['book']}.")
+        return b.check_exit_by_candles(t, now)                             # the rest, with the new stop / BE / trail
 
     def candidate(self, sig, rank, now, check="price back at the 4h mid"):
         try:
