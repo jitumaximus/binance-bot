@@ -39,7 +39,7 @@ class Retrace(TX.Live):
 
     def go(self, side, move_pct, full=False):
         bar = self.scan(TX.candles(big=self.LONG if side == "long" else self.SHORT))
-        book = "LONG BOOK" if side == "long" else "SHORT BOOK"
+        book = "4H RETRACE LONG" if side == "long" else "4H RETRACE SHORT"
         if full:
             fill_book(self.b, book)
         past = -1 if side == "long" else 1          # a long comes down to the mid: "past" is below it
@@ -84,13 +84,13 @@ class Retrace(TX.Live):
     def test_ltc_example(self):
         """LTC 28 Nov: mid 44.575, bought at 43.99 (1.3% below) 4 s after the book freed up. Now: cancelled."""
         bar = self.scan(TX.candles(big=self.LONG))
-        fill_book(self.b, "LONG BOOK")
+        fill_book(self.b, "4H RETRACE LONG")
         self.fd.px[self.SYM] = 101.0                              # the mid trades while the book is full
         self.poll(bar + 60)
-        self.b.book("LONG BOOK")["open_trade"] = None       # the book frees up ...
+        self.b.book("4H RETRACE LONG")["open_trade"] = None       # the book frees up ...
         self.fd.px[self.SYM] = 101.5 * (1 - 0.013)
         self.poll(bar + 64)                                       # ... and nothing is bought late
-        self.assertEqual(self.b.book_trades("LONG BOOK"), [])
+        self.assertEqual(self.b.book_trades("4H RETRACE LONG"), [])
         self.assertIn(FULL_MID, self.ev("4H_CANCEL")[-1]["reason"])
 
 

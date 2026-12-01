@@ -41,8 +41,8 @@ import rsi1h as R
 log = logging.getLogger("bot")
 IST = ZoneInfo("Asia/Kolkata")
 P1H, P5M = 3600, 300
-LONG_BOOK, SHORT_BOOK = X.LONG_BOOK, X.SHORT_BOOK
-BOOKS = X.BOOKS
+LONG_BOOK, SHORT_BOOK = X.SHARED_LONG, X.SHARED_SHORT   # retired 1 Dec 2026 (BO1H_ENABLED=0): re-create before testing
+BOOKS = (LONG_BOOK, SHORT_BOOK)
 STRATS = {"long": "1H BREAKOUT", "short": "1H BREAKDOWN"}
 N_1H = 6                   # 1H candles fetched per symbol and hour (the 3 for a new range + spare)
 N_5M = 98                  # 5m candles per symbol (limit < 100: weight 1); covers 8 h of missed checks

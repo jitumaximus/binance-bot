@@ -1,9 +1,11 @@
 """
-4H RETRACE LONG / 4H RETRACE SHORT on Binance USDT-M perpetuals (28 Nov 2026). Since 29 Nov 2026 they trade inside the
-shared LONG BOOK / SHORT BOOK ($100 each, with 1H BREAKOUT / 1H BREAKDOWN, breakout1h.py): 15x isolated (SHARED_LEVERAGE),
-one trade per book plus one for an impact-capped entry's leftover (SHARED_MAX_OPEN 2), stop 2%. PAPER ONLY (refuses
-live, like rsi1h.py; the exchange-side STOP_MARKET for live is not wired yet). Started by bot.py when RETRACE_ENABLED=1
-(default) in paper mode on EXCHANGE=binance.
+4H RETRACE LONG / 4H RETRACE SHORT on Binance USDT-M perpetuals (28 Nov 2026). Since 1 Dec 2026 each has its own
+$100 book again, "4H RETRACE LONG" / "4H RETRACE SHORT" (29 Nov - 1 Dec 2026 they traded inside the shared LONG BOOK /
+SHORT BOOK, now retired as "LONG BOOK (v1)" / "SHORT BOOK (v1)"): 15x isolated (RETRACE_LEVERAGE), up to
+RETRACE_MAX_OPEN (3) trades at a time per book, each with margin = min(free margin, book equity / 3) at entry (equity =
+cash + margin in open trades, no unrealised P&L), a coin at most once per book. PAPER ONLY (refuses live, like
+rsi1h.py; the exchange-side STOP_MARKET for live is not wired yet). Started by bot.py when RETRACE_ENABLED=1 (default)
+in paper mode on EXCHANGE=binance.
 
 UNIVERSE  the 1H RSI books' universe (TRADING USDT perps, 24h quote volume >= $500k, refreshed hourly).
 SETUP     each coin's own closed 4h candles (Binance 4h, UTC-aligned; checked RETRACE_CHECK_DELAY_SEC, 8 s, after
@@ -12,7 +14,8 @@ SETUP     each coin's own closed 4h candles (Binance 4h, UTC-aligned; checked RE
           red -> 4H RETRACE SHORT. mid = (high + low) / 2, wicks included. Events 4H_SETUP and 4H_ARMED.
 ENTRY     within RETRACE_WINDOW_H (24 h) after that candle closes: when the last trade price comes back to the mid
           (long: at/below it; short: at/above it; watched every RETRACE_POLL_SEC, 3 s, while something is armed, also
-          while the book is full or the bot is paused), capped IOC limit entry through the bot's executor, ONLY while
+          while the book is full or the bot is paused; "full" = RETRACE_MAX_OPEN trades open or free margin < 25% of
+          equity / 3), capped IOC limit entry through the bot's executor, ONLY while
           the price is within RETRACE_ENTRY_CAP_PCT (0.1%) of the mid on either side: mid x 0.999 <= price <= mid x
           1.001 (28 Nov 2026; before, a long could fill any distance below the mid). Beyond that, or the mid trading
           while the book is full: 4H_CANCEL "price past the cap / level traded while the book was full: no late
@@ -28,8 +31,10 @@ STOP      (30 Nov 2026) RETRACE_STOP_PCT (2%) from the entry until the 15m candl
           STOP_SET. Before 30 Nov: fixed 2% (29 Nov) / 1.5% (28 Nov), 1R = that distance.
           Breakeven at RETRACE_BE_R (2R); from RETRACE_TRAIL_START_R (3R) the stop trails at (floor(best R) - 1) x R.
           No target. Exits at market (paper: checked on 1-minute candles, like the 1H RSI books).
-SIZE      as the other books: free margin x 20 isolated, the price-impact limit, liquidation beyond the stop, up to 3
-          trades per book, extra trades only for the leftover of an impact-capped entry, margin >= 25% of the book.
+SIZE      (1 Dec 2026) margin = min(free margin, equity / RETRACE_MAX_OPEN) x 15 isolated, cut by the price-impact
+          limit (average fill within 0.05% of the best price); liquidation beyond the stop; a trade whose margin ends
+          below 25% of equity / 3 is skipped as too small (retried). No leftover rule any more. Simultaneous setups:
+          highest 24h quote volume first.
 """
 import csv
 import logging
@@ -44,10 +49,11 @@ import rsi1h as R
 
 log = logging.getLogger("bot")
 IST = ZoneInfo("Asia/Kolkata")
-# 29 Nov 2026: the strategy trades inside the two shared books (with 1H BREAKOUT / 1H BREAKDOWN, breakout1h.py); the
-# old own books are retired as "4H RETRACE LONG (v2)" / "4H RETRACE SHORT (v2)"
-LONG_BOOK, SHORT_BOOK = "LONG BOOK", "SHORT BOOK"
+# 1 Dec 2026: one book per side again (the shared LONG BOOK / SHORT BOOK of 29 Nov are retired as "(v1)"; the books of
+# 28 Nov as "4H RETRACE LONG (v2)" / "4H RETRACE SHORT (v2)")
+LONG_BOOK, SHORT_BOOK = "4H RETRACE LONG", "4H RETRACE SHORT"
 BOOKS = (LONG_BOOK, SHORT_BOOK)
+SHARED_LONG, SHARED_SHORT = "LONG BOOK", "SHORT BOOK"      # the retired shared books (breakout1h.py, BO1H_ENABLED=0)
 STRATS = {"long": "4H RETRACE LONG", "short": "4H RETRACE SHORT"}
 FULL = "mid traded while the book was full: no late entry"
 P4H, P15M = 14400, 900
@@ -65,10 +71,34 @@ def strat_of(side):
 
 
 def shared_cfg(c, f):
-    """The two shared books' rules (29 Nov 2026), for both strategies in them."""
+    """The two shared books' rules (29 Nov - 1 Dec 2026), kept for breakout1h.py (off since 1 Dec, BO1H_ENABLED=0)."""
     c.update(start_balance=f("SHARED_START_BALANCE", 100), leverage=f("SHARED_LEVERAGE", 15),
              max_open=int(f("SHARED_MAX_OPEN", 2)))     # one trade, plus one for an impact-capped entry's leftover
     return c
+
+
+def book_cfg(c, f):
+    """The 4H RETRACE books' rules (1 Dec 2026)."""
+    c.update(start_balance=f("RETRACE_START_BALANCE", 100), leverage=f("RETRACE_LEVERAGE", 15),
+             max_open=int(f("RETRACE_MAX_OPEN", 3)), min_slot_share=f("RETRACE_MIN_SLOT_SHARE", 0.25))
+    return c
+
+
+def slot_margin(free, equity, max_open):
+    """Margin budget of a new trade: min(free margin, equity / max_open)."""
+    return max(0.0, min(free, equity / max_open)) if max_open > 0 else 0.0
+
+
+def book_full(n_open, free, equity, max_open, min_share):
+    """(reason, short) when a book can take no new trade: max_open trades open, or free margin below
+    min_share x equity / max_open. None when there is room."""
+    if n_open >= max_open:
+        return f"{n_open} of {max_open} trades open", "max open trades"
+    need = min_share * equity / max_open
+    if free < need or free <= 1e-9:
+        return (f"free margin ${free:.2f} < {min_share * 100:g}% of equity ${equity:.2f} / {max_open} (${need:.2f})",
+                "no free margin")
+    return None
 
 
 def load_cfg(env=None):
@@ -87,7 +117,7 @@ def load_cfg(env=None):
              be_r=f("RETRACE_BE_R", 2), trail_start_r=f("RETRACE_TRAIL_START_R", 3),
              check_delay=f("RETRACE_CHECK_DELAY_SEC", 8), poll_sec=f("RETRACE_POLL_SEC", 3),
              fetch_workers=int(f("RETRACE_FETCH_WORKERS", 4)), retry_sec=f("RETRACE_RETRY_SEC", 60))
-    return shared_cfg(c, f)
+    return book_cfg(c, f)
 
 
 # ---------------- pure rules (unit-tested, also used by the dry run) ----------------
@@ -151,11 +181,12 @@ class Retrace4h:
 
     def startup_line(self):
         c = self.c
-        return (f"\n4H RETRACE LONG (LONG BOOK) / 4H RETRACE SHORT (SHORT BOOK) [PAPER]: ON, {c['leverage']:g}x, "
-                f"max {c['max_open']} trades per book (2nd only for an impact-capped leftover) | 4h body > {c['big_x']:g}x the 24-candle average and >= "
+        return (f"\n4H RETRACE LONG / 4H RETRACE SHORT [PAPER]: ON, ${c['start_balance']:g} each, {c['leverage']:g}x, "
+                f"up to {c['max_open']} trades per book, margin min(free, equity / {c['max_open']}) | 4h body > {c['big_x']:g}x the 24-candle average and >= "
                 f"{c['body_share'] * 100:g}% of the range; entry back at its 50% within {c['window_h']:g}h (cap "
                 f"{c['entry_cap_pct'] * 100:g}% past the mid) | stop {c['stop_pct'] * 100:g}%, 1R = {c['stop_pct'] * 100:g}%"
-                f", BE {c['be_r']:g}R, trail from {c['trail_start_r']:g}R, no target | size as the 1H RSI books")
+                f" until the 15m entry candle closes, then 1 tick beyond it (max 2%), BE {c['be_r']:g}R, trail from "
+                f"{c['trail_start_r']:g}R, no target")
 
     def prods(self):
         r1 = getattr(self.b, "rsi1h", None)
@@ -169,10 +200,13 @@ class Retrace4h:
                 log.exception("4H RETRACE universe load failed")
         return self.own_prods
 
+    def full_reason(self, book):
+        b, c = self.b, self.c
+        return book_full(len(b.book_trades(book)), b.free_margin(book), b.book(book)["balance"], c["max_open"],
+                         c["min_slot_share"])
+
     def has_room(self, side):
-        book = book_of(side)
-        return (len(self.b.book_trades(book)) < self.c["max_open"]
-                and R.avail_margin(self.b, book, self.c["min_trade_margin"])[1] is None)
+        return self.full_reason(book_of(side)) is None
 
     # ---- schedule ----
     def tick(self, now, defer=False):
@@ -275,6 +309,7 @@ class Retrace4h:
                 n_armed += 1
                 self.b.event("4H_ARMED", book=book_of(s["side"]), strategy=strat_of(s["side"]), side=s["side"], symbol=sym, candle=ist(s["candle"]),
                              mid=s["mid"], expires=ist(a["expires"]))
+        self.st["universe"] = job["n"]                                  # coins scanned (mintoro-api)
         cut = now - 3 * 86400
         self.st["used"] = {k: v for k, v in used.items() if v >= cut}
         self.st["last_bar"] = bar
@@ -359,17 +394,13 @@ class Retrace4h:
         BOOK = book_of(side)
         p = self.prods().get(sym)
         cand = sig["cand"]
-        if len(b.book_trades(BOOK)) >= c["max_open"]:
-            return self.skip(sig, f"{BOOK} already has {len(b.book_trades(BOOK))} trades open", "max open trades")
-        avail, why = R.avail_margin(b, BOOK, c["min_trade_margin"])
+        why = self.full_reason(BOOK)
         if why:
-            return self.skip(sig, why[0], why[1])
+            return self.skip(sig, f"{BOOK}: {why[0]}", why[1])
         if p is None:
             return self.skip(sig, "not in the universe any more", "not in universe")
-        held = [n for n, t in b.open_trades() if t["product_id"] == p["id"]]
-        if held:
-            return self.skip(sig, f"this coin is already held by {held[0]}",
-                             "already held" if held[0] == BOOK else "held by another book")
+        if any(t["product_id"] == p["id"] for t in b.book_trades(BOOK)):     # never twice in the same book
+            return self.skip(sig, f"this coin is already held by {BOOK}", "already held")
         try:
             ob = b.data.orderbook(sym, c["book_depth"])
         except Exception as ex:  # noqa: BLE001
@@ -396,17 +427,18 @@ class Retrace4h:
         if liq_pct <= c["stop_pct"] + b.cfg.get("entry_slip_cap_pct", 0.001):
             return self.skip(sig, f"liquidation {liq:g} ({liq_pct * 100:.2f}%) is not beyond the stop {stop:g}",
                              "liquidation before stop")
-        equity = b.book(BOOK)["balance"]
-        free = avail
+        equity = b.book(BOOK)["balance"]                                # cash + margin in open trades
+        free = b.free_margin(BOOK)
+        slot = slot_margin(free, equity, c["max_open"])                 # min(free, equity / 3)
         impact = R.impact_limit(lv, p["cv"], c["max_impact"])           # order book: average fill within 0.05%
-        n, info = R.size_for(free, lev, entry, p["cv"], p["min_notional"], impact)
+        n, info = R.size_for(slot, lev, entry, p["cv"], p["min_notional"], impact)
         cand.update(free_margin=round(free, 4), target_qty=info.get("target_qty"), impact_qty=info.get("impact_qty"))
         if n < 1:
             return self.skip(sig, f"size: {info.get('skip')}", info.get("short", "size (min notional)"))
-        need = c["min_trade_margin"] * equity
+        need = c["min_slot_share"] * equity / c["max_open"]
         if info["margin"] < need:
             return self.skip(sig, f"too small: margin ${info['margin']:.2f} ({info['binding']} binds) < "
-                                  f"{c['min_trade_margin'] * 100:g}% of the book's balance ${equity:.2f} (${need:.2f})",
+                                  f"{c['min_slot_share'] * 100:g}% of equity ${equity:.2f} / {c['max_open']} (${need:.2f})",
                              "too small")
         cand["size"] = n * p["cv"]
         tx = {"side": side, "symbol": sym, "product_id": p["id"], "contracts": n, "cv": p["cv"], "tick": tick}
@@ -435,14 +467,16 @@ class Retrace4h:
                   f" | fill {qty:g}/{x['qty_intended']:g} @ {entry:g} (ref {x['entry_ref']:g}, cap {x['entry_cap']:g}, "
                   f"{x['entry_children']} IOC, slippage {x['entry_slip_pct']:+.3f}% = ${x['entry_slip_usd']:.4f}"
                   + (", price-impact limit" if x["liq_capped"] == "yes" else "") + ")"
-                  f" | size: target {info['target_qty']:g} (free ${free:.2f} x {lev:g}), impact limit "
+                  f" | size: target {info['target_qty']:g} (margin ${slot:.2f} = min(free ${free:.2f}, equity "
+                  f"${equity:.2f} / {c['max_open']}) x {lev:g}), impact limit "
                   f"{info['impact_qty']:g} | liq {liq:g}, loss if stopped ${loss_usd:.2f} = {loss_pct:.1f}% of the book")
         t = {"mode": b.cfg["mode"], "book": BOOK, "side": side, "symbol": sym, "product_id": p["id"],
              "contracts": n, "cv": p["cv"], "tick": tick, "entry": entry, "stop": stop, "tp": None,
              "signal_close": sig["ltp"], "rsi": None, "strategy": "retrace4h", "strategy_name": strat_of(side),
              "extra": {"detail": detail, "mid": a["mid"], "candle": a["candle"], "cap": cap, "r": r,
                        "last_price": sig["ltp"], "target_qty": info["target_qty"], "impact_qty": info["impact_qty"],
-                       "size_binding": info["binding"], "free_margin": round(free, 4)},
+                       "size_binding": info["binding"], "free_margin": round(free, 4), "slot_margin": round(slot, 4),
+                       "equity": round(equity, 4)},
              "ob": None, "setup_time": a["candle"], "opened_ts": int(now), "last_checked": int(now),
              "equity": equity, "protected": None, "stop_source": "hard", "exec": tx["exec"],   # 2% until the 15m stop
              "leverage": lev, "margin": info["margin"], "hard_stop": stop, "liq_price": liq,
@@ -453,7 +487,6 @@ class Retrace4h:
              "stop15": {"close": (int(now) // P15M + 1) * P15M, "done": False},
              "be_r": c["be_r"], "trail_start_r": c["trail_start_r"]}
         sig["taken"] = True
-        R.record_leftover(b.book(BOOK), x["liq_capped"], free, info["margin"], sym, now)
         b.finish_entry(t, info, now)
         t["risk0"] = r                     # 1R = 1.5% of the entry (the stop rounds to the tick)
         b.save_state()
@@ -508,7 +541,9 @@ class Retrace4h:
                 candle=ist(c["time"]), candle_high=c["high"], candle_low=c["low"], old_stop=old, stop=stop, why=why,
                 r_pct=round(r_pct, 3))
         lvl = f"low {c['low']:g}" if t["side"] == "long" else f"high {c['high']:g}"
-        b.tg.send(f"STOP SET [{t['book']} · {t.get('strategy_name')}] {t['symbol']} {t['side'].upper()} [{t['mode']}]\n"
+        name = t.get("strategy_name")
+        tg = f"{t['book']} · {name}" if name and name != t["book"] else t["book"]
+        b.tg.send(f"STOP SET [{tg}] {t['symbol']} {t['side'].upper()} [{t['mode']}]\n"
                   f"15m entry candle {hm15(c['time'])}-{hm15(c['time'] + P15M)} IST closed, {lvl}: stop {old:g} -> {stop:g} "
                   f"({r_pct:.2f}% from entry {t['entry']:g}, {why}).\n1R = {t['risk0']:.6g}; stop to entry at "
                   f"{t.get('be_r', 2):g}R, trailing in whole R from {t.get('trail_start_r', 3):g}R. Loss if stopped "

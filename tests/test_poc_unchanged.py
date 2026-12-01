@@ -46,7 +46,8 @@ ADDED = {"Bot.paused_books", "Bot.poc_pause_step",          # POC_ENABLED=0 paus
          "Bot.margin_pcts", "pct_text", "stop_text",        # 1H RSI % on margin in /status (27 Nov 2026)
          "Bot.manage_ema20_paper",                          # EMA20 PULLBACK paper exits (28 Nov 2026)
          "Bot.all_prices",                                  # one price snapshot for EMA20 / 4H RETRACE (28 Nov 2026)
-         "tag"}                                             # [book · strategy] in Telegram texts (29 Nov 2026)
+         "tag",                                             # [book · strategy] in Telegram texts (29 Nov 2026)
+         "Bot.book_line"}                                   # equity / cash / P&L line of the 4H RETRACE books (1 Dec 2026)
 POC_FUNCS = ("Bot.tick_poc", "Bot.poc_pending_step", "Bot.poc_filled", "Bot.poc_place_limit", "Bot.poc_cancel",
              "Bot.poc_take_at_poc", "Bot.build_pocs", "Bot.poc_tier1", "Bot.manage_poc_live", "Bot.touch_stop_price",
              "Bot.set_touch_stop", "Bot.apply_be", "Bot.entry_allowed",
