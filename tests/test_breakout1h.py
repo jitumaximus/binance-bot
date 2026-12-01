@@ -208,16 +208,18 @@ class Live(unittest.TestCase):
 
 
 class SharedBooks(unittest.TestCase):
-    """Both strategies in one book: one trade at a time, highest 24h volume first across the two strategies."""
+    """The arbiter in Bot.tick: signals of both strategies run highest 24h volume first. Since 1 Dec 2026 4H RETRACE
+    has its own books (up to 3 trades each); 1H BREAKOUT / BREAKDOWN is off by default (BO1H_ENABLED=0)."""
     ev = TR.Runner.ev
 
     def setUp(self):
         TR.Runner.setUp(self)
         self.b.bo1h.ensure_books()
+        self.b.retrace.ensure_books()
 
-    def test_15x_one_trade_and_volume_order(self):
+    def test_15x_and_volume_order(self):
         self.assertEqual((self.b.bo1h.c["leverage"], self.b.retrace.c["leverage"]), (15, 15))
-        self.assertEqual((self.b.bo1h.c["max_open"], self.b.retrace.c["max_open"]), (2, 2))
+        self.assertEqual((self.b.bo1h.c["max_open"], self.b.retrace.c["max_open"]), (2, 3))
         self.assertEqual((self.b.bo1h.c["hard_stop"], self.b.retrace.c["stop_pct"]), (0.02, 0.02))
         order = []
         sigs = [(1_000, lambda: order.append("retrace, low vol")), (9_000, lambda: order.append("breakout, high vol"))]
@@ -234,38 +236,47 @@ class SharedBooks(unittest.TestCase):
 
     def test_retired_books_are_not_listed(self):
         self.b.state["books"]["EMA20 LONG"] = dict(self.b.new_book(80.0), retired_at="2026-11-29T00:00:00+05:30")
+        self.b.state["books"]["LONG BOOK (v1)"] = dict(self.b.new_book(92.2), retired_at="2026-12-01T19:30:00+05:30")
         self.assertNotIn("EMA20 LONG", self.b.book_names())
-        self.assertIn("LONG BOOK", self.b.book_names())
+        self.assertNotIn("LONG BOOK (v1)", self.b.book_names())
+        self.assertIn("4H RETRACE LONG", self.b.book_names())
 
 
 class StartupLive(unittest.TestCase):
-    """29 Nov 2026: the bot must start with 1H RSI and EMA20 off (their retired default) and only the shared books on
-    (the first deploy crashed here: the trades.csv header helper was given the 4H RETRACE object)."""
-    def test_starts_with_rsi1h_and_ema20_off(self):
+    """The bot as the live .env starts it (no BO1H_ENABLED / RSI1H_ENABLED / EMA20_ENABLED keys): only the two 4H
+    RETRACE books (1 Dec 2026). 29 Nov 2026: the first shared-books deploy crashed in startup (trades.csv header)."""
+    def test_starts_with_only_the_4h_retrace_books(self):
         import tempfile
         from unittest import mock
         import bot
         env = {"EXCHANGE": "binance", "DRY_RUN": "1", "ENABLE_POC": "0", "ENABLE_SHORT": "0", "ENABLE_LONG": "0",
-               "ENABLE_BREAKOUT": "0", "RSI1H_ENABLED": "0", "EMA20_ENABLED": "0", "RETRACE_ENABLED": "1",
-               "BO1H_ENABLED": "1", "START_CAPITAL_INR": "11890", "USD_INR_RATE": "85"}
+               "ENABLE_BREAKOUT": "0", "START_CAPITAL_INR": "11890", "USD_INR_RATE": "85"}
+        clear = ("RSI1H_ENABLED", "EMA20_ENABLED", "RETRACE_ENABLED", "BO1H_ENABLED")
         with mock.patch.dict(os.environ, env):
+            for k in clear:
+                os.environ.pop(k, None)
             cfg = bot.make_cfg()
             cfg["data_dir"] = tempfile.mkdtemp()
             b = bot.Bot(cfg)
         self.assertIsNone(b.rsi1h)
         self.assertIsNone(b.ema20)
         self.assertIsNotNone(b.retrace)
-        self.assertIsNotNone(b.bo1h)
+        self.assertIsNone(b.bo1h)                                     # no ranges, no breaks
         b.state["exchange"] = "binance"
-        b.state["books"] = {"EMA20 LONG": dict(b.new_book(80.0), retired_at="2026-11-29T14:10:26+05:30")}
+        b.state["books"] = {"EMA20 LONG": dict(b.new_book(80.0), retired_at="2026-11-29T14:10:26+05:30"),
+                            "LONG BOOK (v1)": dict(b.new_book(92.2), retired_at="2026-12-01T19:30:00+05:30")}
         sent = []
         b.tg.send = sent.append
         b.get_products = lambda force=False: [{"id": 1, "symbol": "BTCUSDT", "tick": 0.1, "cv": 0.001,
                                                "type": "perpetual_futures", "stock_token": False}]
         b.startup()
-        self.assertEqual(b.book_names(), ["LONG BOOK", "SHORT BOOK"])
-        self.assertIn("LONG BOOK: $100.00", sent[-1])
-        self.assertIn("1H BREAKOUT (LONG BOOK)", sent[-1])
+        self.assertEqual(b.book_names(), ["4H RETRACE LONG", "4H RETRACE SHORT"])
+        self.assertIn("4H RETRACE LONG", sent[-1])
+        self.assertIn("up to 3 trades per book", sent[-1])
+        self.assertNotIn("1H BREAKOUT", sent[-1])
+        self.assertNotIn("LONG BOOK", sent[-1])
+        self.assertNotIn("One position at a time", sent[-1])               # the old POC-era lines are left out
+        self.assertNotIn("Breakout ranges armed", b.status_text())
         with open(b.trades_file) as fh:
             self.assertTrue(fh.readline().rstrip().endswith("strategy_name"))
 

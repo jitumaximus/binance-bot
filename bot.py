@@ -241,8 +241,9 @@ def make_cfg():
         "enable_ema20": b("EMA20_ENABLED", "0"),          # retired 29 Nov 2026 (books kept in state.json)
         # 4H RETRACE LONG / SHORT (retrace4h.py, 28 Nov 2026): paper on Binance only; settings RETRACE_*
         "enable_retrace": b("RETRACE_ENABLED", "1"),
-        # 1H BREAKOUT / 1H BREAKDOWN (breakout1h.py, 29 Nov 2026): in the shared LONG BOOK / SHORT BOOK with 4H RETRACE
-        "enable_bo1h": b("BO1H_ENABLED", "1"),
+        # 1H BREAKOUT / 1H BREAKDOWN (breakout1h.py, 29 Nov 2026): in the shared LONG BOOK / SHORT BOOK with 4H RETRACE;
+        # off since 1 Dec 2026 (no ranges, no breaks), the books retired as "LONG BOOK (v1)" / "SHORT BOOK (v1)"
+        "enable_bo1h": b("BO1H_ENABLED", "0"),
         "poc_away_pct": f("POC_AWAY_PCT", 2.0),            # top coins (POC_MAJORS)
         "poc_away_other_pct": f("POC_AWAY_OTHER_PCT", 5.0),  # every other coin (stock/ETF tokens use 2%)
         "poc_majors": lst("POC_MAJORS") or [x + ("USDT" if exchange == "binance" else "USD") for x in
@@ -1302,8 +1303,7 @@ class Bot:
         return [n for n, on in zip(BOOKS, (c["enable_short"], c["enable_long"], c["enable_breakout"], c["enable_breakdown"],
                                          c["enable_poc"], c.get("enable_rsi1h"), c.get("enable_rsi1h"),
                                          c.get("enable_ema20"), c.get("enable_ema20"),
-                                         c.get("enable_retrace") or c.get("enable_bo1h"),
-                                         c.get("enable_retrace") or c.get("enable_bo1h"))) if on]
+                                         c.get("enable_retrace"), c.get("enable_retrace"))) if on]
 
     def paused_books(self):
         return ["POC RETURN"] if self.cfg["enable_poc"] and self.cfg["poc_paused"] else []
@@ -2458,9 +2458,10 @@ class Bot:
                 f"Target: none - stop to entry at {t['be_r']:g}R, trailing in whole R from {t['trail_start_r']:g}R\n"
                 f"Size: {t['contracts'] * t['cv']:g} (~${t['notional']:.0f} notional), {t['leverage']:g}x isolated, "
                 f"margin ${t['margin']:.2f} | liquidation {fmt(t['liq_price'])}\n"
-                f"Sizing: target {x.get('target_qty', 0):g} (free margin ${x.get('free_margin', 0):.2f} x {t['leverage']:g}), "
-                f"0.05% impact limit {x.get('impact_qty', 0):g} -> {x.get('size_binding', '')} binds\n"
-                f"{bk}: {len(self.book_trades(bk))} trade(s) open, free margin ${self.free_margin(bk):.2f}\n"
+                f"Sizing: target {x.get('target_qty', 0):g} (margin ${x.get('slot_margin', 0):.2f} = min(free "
+                f"${x.get('free_margin', 0):.2f}, equity ${x.get('equity', 0):.2f} / {self.retrace.c['max_open']}) x "
+                f"{t['leverage']:g}), 0.05% impact limit {x.get('impact_qty', 0):g} -> {x.get('size_binding', '')} binds\n"
+                f"{self.book_line(bk)}\n"
                 f"{x['detail']}\nNo real order placed (paper mode).")
             return
         if t.get("strategy") == "bo1h":
@@ -2973,6 +2974,13 @@ class Bot:
         )
 
     # ---- telegram commands ----
+    def book_line(self, n):
+        """Equity (cash + margin in open trades), cash (free margin), realised P&L since the book started, open trades."""
+        b, trades = self.book(n), self.book_trades(n)
+        mx = self.retrace.c["max_open"] if self.retrace and n in retrace4h.BOOKS else None
+        return (f"{n}: equity ${b['balance']:.2f} | cash ${self.free_margin(n):.2f} | P&L ${b['balance'] - b['start']:+.2f} "
+                f"(start ${b['start']:.2f}) | {len(trades)}{f' of {mx}' if mx else ''} trade(s) open")
+
     def status_text(self):
         c, st = self.cfg, self.state
         dk, _ = period_keys(time.time())
@@ -2982,6 +2990,11 @@ class Bot:
             d = b["day"].get(dk, {})
             trades = self.book_trades(n)
             tag = (" (paused)" if n in self.paused_books() else "") if n in self.enabled_books() else " (off)"
+            if n in retrace4h.BOOKS:                    # 1 Dec 2026: up to 3 trades each
+                lines.append(f"\n{self.book_line(n).replace(n, n + tag, 1)} | today {d.get('trades', 0)} trades, "
+                             f"${d.get('pnl', 0):+.2f}")
+                lines += [self.trade_status_line(t, b["balance"]) for t in trades] or ["  no position"]
+                continue
             lines.append(f"\n{n}{tag}: ${b['balance']:.2f} "
                          f"(start ${b['start']:.2f}) | today {d.get('trades', 0)} trades, ${d.get('pnl', 0):+.2f}"
                          + (f" | {len(trades)} open, free margin ${self.free_margin(n):.2f}" if len(trades) > 1 else "")
@@ -2990,13 +3003,15 @@ class Bot:
             lines += [self.trade_status_line(t, b["balance"]) for t in trades] or ["  no position"]
         lines.append("")
         lines.append(self.wallet_line().strip() or "")
-        lines.append(f"Short setups armed: {len(st['armed'])}")
-        top = sorted(st["armed"].items(), key=lambda kv: -kv[1]["rsi"])[:5]
-        lines += [f"  {s} RSI {v['rsi']}" for s, v in top]
-        armed_l = st.get("armed_long", {})
-        lines.append(f"Long setups armed: {len(armed_l)}")
-        top = sorted(armed_l.items(), key=lambda kv: kv[1]["rsi"])[:5]
-        lines += [f"  {s} RSI {v['rsi']}" for s, v in top]
+        old = c["enable_poc"] or c["enable_short"] or c["enable_long"] or c["enable_breakout"]   # 1 Dec 2026: the
+        if old:                                     # old strategies' armed lists only when one of them can still run
+            lines.append(f"Short setups armed: {len(st['armed'])}")
+            top = sorted(st["armed"].items(), key=lambda kv: -kv[1]["rsi"])[:5]
+            lines += [f"  {s} RSI {v['rsi']}" for s, v in top]
+            armed_l = st.get("armed_long", {})
+            lines.append(f"Long setups armed: {len(armed_l)}")
+            top = sorted(armed_l.items(), key=lambda kv: kv[1]["rsi"])[:5]
+            lines += [f"  {s} RSI {v['rsi']}" for s, v in top]
         pc = st.get("poc") or {}
         if self.cfg["enable_poc"] and self.cfg["poc_paused"]:
             lines.append("POC RETURN: paused (POC_ENABLED=0) - no new orders or trades")
@@ -3008,8 +3023,9 @@ class Bot:
             top = [(k, x) for k, x in lv.items() if x["armed_long"] or x["armed_short"]][:8]
             lines += [f"  {k} POC {x['poc']:.6g} armed {'LONG' if x['armed_long'] else ''}"
                       f"{' SHORT' if x['armed_short'] else ''}" for k, x in top]
-        bo = st.get("armed_bo", {})
-        lines.append(f"Breakout ranges armed this hour: {len(bo)}")
+        bo = st.get("armed_bo", {}) if old else {}
+        if old:
+            lines.append(f"Breakout ranges armed this hour: {len(bo)}")
         top = sorted(bo.items(), key=lambda kv: kv[1]["band_pct"])[:5]
         lines += [f"  {s} range high {v['range_high']} ({v['band_pct']}%)" for s, v in top]
         if self.rsi1h:
@@ -3275,11 +3291,12 @@ class Bot:
             log.info("ENABLE_BOOKJUMP=1 in .env is ignored: BOOK JUMP is retired (BJ_ENABLED=1 would start it)")
         log.info("Books running: %s%s", ", ".join(self.enabled_books()),
                  f" (paused: {', '.join(self.paused_books())})" if self.paused_books() else "")
-        self.tg.send(
-            f"Bot started [{c['mode']}]\n{len(prods)} instruments, account ${eq:.2f} (Rs {self.inr(eq):.0f})\n"
-            + "\n".join(f"  {n}: ${self.book(n)['balance']:.2f}" + (" (paused)" if n in self.paused_books() else "")
-                        for n in self.book_names()) + bj_line + "\n"
-            + self.strategy_desc() + "\nOne position at a time per strategy; a coin is held by one strategy at most"
+        # the old single-strategy lines (POC era); left out when only the 4H RETRACE books run (1 Dec 2026: they said
+        # "one position at a time per strategy", the books now hold up to 3)
+        legacy = c["enable_poc"] or c["enable_short"] or c["enable_long"] or c["enable_breakout"] or \
+            not (self.retrace and set(self.book_names()) <= set(retrace4h.BOOKS))
+        legacy_txt = (
+            self.strategy_desc() + "\nOne position at a time per strategy; a coin is held by one strategy at most"
             + (f" | stop to entry at +{c['be_trigger_r']:g}R" if c["be_trigger_r"] > 0 else "")
             + (f" | order book {c['ob_min_ratio']:g}x within {c['ob_depth_pct']:g}%" if c["ob_filter"] else "") + "\n"
             f"Leverage {c['leverage']:g}x | "
@@ -3288,7 +3305,12 @@ class Bot:
             f"Limits: daily loss " + (f"{c['daily_loss_pct']:g}% of the day's starting equity" if c["daily_loss_pct"] > 0 else "off")
             + (f", trades/day {c['max_trades_day']}" if c["max_trades_day"] > 0 else "")
             + (f", trades/month {c['max_trades_month']}" if c["max_trades_month"] > 0 else "")
-            + (f", monthly loss {c['monthly_loss_pct']:g}%" if c["monthly_loss_pct"] > 0 else "") + "\n"
+            + (f", monthly loss {c['monthly_loss_pct']:g}%" if c["monthly_loss_pct"] > 0 else "") + "\n")
+        self.tg.send(
+            f"Bot started [{c['mode']}]\n{len(prods)} instruments, account ${eq:.2f} (Rs {self.inr(eq):.0f})\n"
+            + "\n".join(f"  {n}: ${self.book(n)['balance']:.2f}" + (" (paused)" if n in self.paused_books() else "")
+                        for n in self.book_names()) + bj_line + "\n"
+            + (legacy_txt if legacy else "") +
             "Commands: /status /summary /pause /resume /killswitch"
         )
         self.event("STARTED", mode=c["mode"], instruments=len(prods), equity_usd=round(eq, 2),
