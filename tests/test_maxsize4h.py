@@ -155,6 +155,11 @@ class Live(unittest.TestCase):
         self.assertEqual(len(ex), 1)                                         # once per day
         self.assertEqual(ex[0]["symbols"], ["PAXGUSDT", "USDCUSDT"])
 
+    def test_excluded_listed_at_startup(self):
+        self.b.startup()
+        self.assertEqual(self.ev("4H_EXCLUDED")[-1]["symbols"], ["PAXGUSDT", "USDCUSDT"])
+        self.assertTrue(any("4H RETRACE excluded as stablecoin / pegged: PAXGUSDT, USDCUSDT" in m for m in self.sent))
+
     def test_quiet_setup_is_skipped_not_armed(self):
         bar = self.scan(["AUSDT"], c4=quiet_candles())
         self.assertEqual(self.x.st["armed"], {})

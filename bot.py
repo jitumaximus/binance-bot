@@ -3280,6 +3280,11 @@ class Bot:
             bj_line += f"\nEMA20 books: NOT started - paper mode on Binance only ({self.ema20_refused})."
         if self.retrace:
             bj_line += self.retrace.startup_line()
+            try:                          # 2 Dec 2026: list the excluded stablecoins / pegged tokens at startup
+                self.retrace.prods()
+                bj_line += f"\n4H RETRACE excluded as stablecoin / pegged: {', '.join(self.retrace.pegged) or 'none'}"
+            except Exception:  # noqa: BLE001
+                log.exception("4H RETRACE universe load at startup failed")
         elif self.retrace_refused:
             bj_line += f"\n4H RETRACE books: NOT started - paper mode on Binance only ({self.retrace_refused})."
         if self.bo1h:
