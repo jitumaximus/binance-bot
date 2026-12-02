@@ -2458,8 +2458,7 @@ class Bot:
                 f"Target: none - stop to entry at {t['be_r']:g}R, trailing in whole R from {t['trail_start_r']:g}R\n"
                 f"Size: {t['contracts'] * t['cv']:g} (~${t['notional']:.0f} notional), {t['leverage']:g}x isolated, "
                 f"margin ${t['margin']:.2f} | liquidation {fmt(t['liq_price'])}\n"
-                f"Sizing: target {x.get('target_qty', 0):g} (margin ${x.get('slot_margin', 0):.2f} = min(free "
-                f"${x.get('free_margin', 0):.2f}, equity ${x.get('equity', 0):.2f} / {self.retrace.c['max_open']}) x "
+                f"Sizing: target {x.get('target_qty', 0):g} (free margin ${x.get('free_margin', 0):.2f} x "
                 f"{t['leverage']:g}), 0.05% impact limit {x.get('impact_qty', 0):g} -> {x.get('size_binding', '')} binds\n"
                 f"{self.book_line(bk)}\n"
                 f"{x['detail']}\nNo real order placed (paper mode).")
