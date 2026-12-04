@@ -178,6 +178,7 @@ class Stop15m(Live):
     """30 Nov 2026: 2% hard stop until the entry's 15m candle closes, then 1 tick beyond its low / high (max 2%)."""
     def enter(self, side="long"):
         big = (100.0, 103.1, 99.9, 103.0) if side == "long" else (103.0, 103.1, 99.9, 100.0)
+        self.b.retrace.c["stop_15m"] = True            # 4 Dec 2026: off by default (RETRACE_15M_STOP=0)
         bar = self.scan(candles(big=big))
         self.fd.px[self.SYM] = 101.5
         self.poll(bar + 63)

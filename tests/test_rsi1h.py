@@ -261,9 +261,10 @@ class Runner(unittest.TestCase):
         self.d = tempfile.mkdtemp()
         # 29 Nov 2026: 1H RSI and EMA20 are off by default (retired); the tests switch every strategy on
         saved = {k: os.environ.get(k) for k in ("EXCHANGE", "DRY_RUN", "RSI1H_ENABLED", "ENABLE_POC", "EMA20_ENABLED",
-                                                "RETRACE_ENABLED", "BO1H_ENABLED")}
+                                                "RETRACE_ENABLED", "BO1H_ENABLED", "FIB_ENABLED")}
         os.environ.update(EXCHANGE="binance", DRY_RUN="1", RSI1H_ENABLED="1", ENABLE_POC="1", EMA20_ENABLED="1",
-                          RETRACE_ENABLED="1", BO1H_ENABLED="1")
+                          RETRACE_ENABLED="1", BO1H_ENABLED="1",
+                          FIB_ENABLED=getattr(self, "FIB_ENABLED", "0"))    # FIB 61.8: on in tests/test_fib618.py
         try:
             cfg = bot.make_cfg()
         finally:

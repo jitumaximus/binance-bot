@@ -82,7 +82,9 @@ CAND_COLS = ["time", "bot", "book", "symbol", "side", "check", "taken", "reason"
              # EMA20 PULLBACK (28 Nov 2026): EMA20 at arming, 1R as % of the entry (level = trigger, ref_time = alert)
              "ema20", "r_pct",
              # shared books (29 Nov 2026): the strategy inside the book (book = LONG BOOK / SHORT BOOK)
-             "strategy"]
+             "strategy",
+             # FIB 61.8 (4 Dec 2026): the levels of the leg at the check, its target (the extreme), leg in ATR
+             "level_618", "level_786", "target", "leg_atr", "us_hours"]
 
 
 def load_cfg(env=None):
@@ -466,7 +468,9 @@ class Rsi1h:
                   # 27 Nov 2026: net P&L as % of the margin the trade used (1H RSI)
                   "pnl_pct_margin",
                   # 29 Nov 2026: the strategy inside a shared book ("strategy" above is the book's name)
-                  "strategy_name"]
+                  "strategy_name",
+                  # 4 Dec 2026: FIB 61.8 trades: the leg in ATR(14, 1h) at the break, entry inside 09:30-16:00 New York
+                  "leg_atr", "us_hours"]
 
     def ensure_trades_header(self):
         """trades.csv ends with ...,session,shadow_exit_pnl,setup. Only the header line is touched (older rows simply

@@ -243,15 +243,15 @@ class SharedBooks(unittest.TestCase):
 
 
 class StartupLive(unittest.TestCase):
-    """The bot as the live .env starts it (no BO1H_ENABLED / RSI1H_ENABLED / EMA20_ENABLED keys): only the two 4H
-    RETRACE books (1 Dec 2026). 29 Nov 2026: the first shared-books deploy crashed in startup (trades.csv header)."""
+    """The bot as the live .env starts it (no BO1H_ENABLED / RSI1H_ENABLED / EMA20_ENABLED / FIB_ENABLED keys): the
+    two 4H RETRACE books (1 Dec 2026) and the two FIB 61.8 books (4 Dec 2026). 29 Nov 2026: the first shared-books deploy crashed in startup (trades.csv header)."""
     def test_starts_with_only_the_4h_retrace_books(self):
         import tempfile
         from unittest import mock
         import bot
         env = {"EXCHANGE": "binance", "DRY_RUN": "1", "ENABLE_POC": "0", "ENABLE_SHORT": "0", "ENABLE_LONG": "0",
                "ENABLE_BREAKOUT": "0", "START_CAPITAL_INR": "11890", "USD_INR_RATE": "85"}
-        clear = ("RSI1H_ENABLED", "EMA20_ENABLED", "RETRACE_ENABLED", "BO1H_ENABLED")
+        clear = ("RSI1H_ENABLED", "EMA20_ENABLED", "RETRACE_ENABLED", "BO1H_ENABLED", "FIB_ENABLED")
         with mock.patch.dict(os.environ, env):
             for k in clear:
                 os.environ.pop(k, None)
@@ -270,7 +270,8 @@ class StartupLive(unittest.TestCase):
         b.get_products = lambda force=False: [{"id": 1, "symbol": "BTCUSDT", "tick": 0.1, "cv": 0.001,
                                                "type": "perpetual_futures", "stock_token": False}]
         b.startup()
-        self.assertEqual(b.book_names(), ["4H RETRACE LONG", "4H RETRACE SHORT"])
+        self.assertEqual(b.book_names(), ["4H RETRACE LONG", "4H RETRACE SHORT", "FIB 61.8 LONG", "FIB 61.8 SHORT"])
+        self.assertIn("FIB 61.8 LONG / FIB 61.8 SHORT [PAPER]: ON", sent[-1])
         self.assertIn("4H RETRACE LONG", sent[-1])
         self.assertIn("up to 3 trades per book", sent[-1])
         self.assertNotIn("1H BREAKOUT", sent[-1])
@@ -278,7 +279,7 @@ class StartupLive(unittest.TestCase):
         self.assertNotIn("One position at a time", sent[-1])               # the old POC-era lines are left out
         self.assertNotIn("Breakout ranges armed", b.status_text())
         with open(b.trades_file) as fh:
-            self.assertTrue(fh.readline().rstrip().endswith("strategy_name"))
+            self.assertTrue(fh.readline().rstrip().endswith("strategy_name,leg_atr,us_hours"))
 
 
 if __name__ == "__main__":

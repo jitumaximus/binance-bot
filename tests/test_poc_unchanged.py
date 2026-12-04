@@ -55,7 +55,8 @@ POC_FUNCS = ("Bot.tick_poc", "Bot.poc_pending_step", "Bot.poc_filled", "Bot.poc_
              "Bot.manage_open_trade", "Bot.run", "poc_price", "size_trade", "size_by_margin")
 ENV = {"EXCHANGE": "binance", "DRY_RUN": "1", "ENABLE_POC": "1", "ENABLE_SHORT": "0", "ENABLE_LONG": "0",
        "ENABLE_BREAKOUT": "0", "POC_SKIP_US_SESSION": "1", "START_CAPITAL_INR": "11890", "USD_INR_RATE": "85",
-       "RSI1H_ENABLED": "0", "EMA20_ENABLED": "0", "RETRACE_ENABLED": "0", "BO1H_ENABLED": "0"}
+       "RSI1H_ENABLED": "0", "EMA20_ENABLED": "0", "RETRACE_ENABLED": "0", "BO1H_ENABLED": "0",
+       "FIB_ENABLED": "0"}
 CLEAR = ("ENABLE_BOOKJUMP", "BJ_ENABLED", "POC_ENABLED")
 PROD = {"id": 1, "symbol": "BTCUSDT", "tick": 0.1, "cv": 0.001, "type": "perpetual_futures", "stock_token": False}
 
@@ -161,6 +162,7 @@ class PocUnchanged(unittest.TestCase):
         self.assertEqual(new.pop("enable_ema20"), False)            # EMA20 PULLBACK (28 Nov 2026), off here
         self.assertEqual(new.pop("enable_retrace"), False)          # 4H RETRACE (28 Nov 2026), off here
         self.assertEqual(new.pop("enable_bo1h"), False)             # 1H BREAKOUT (29 Nov 2026), off here
+        self.assertEqual(new.pop("enable_fib"), False)              # FIB 61.8 (4 Dec 2026), off here
         self.assertEqual(new.pop("poc_paused"), False)              # POC_ENABLED unset = running
         for k, v in (("entry_slip_cap_pct", 0.001), ("liq_cap_pct", 0.3), ("entry_max_children", 20),
                      ("exit_slip_cap_pct", 0.001), ("exit_guard_r", 0.5), ("exit_max_children", 20)):
