@@ -26,7 +26,12 @@ ENTRY     within RETRACE_WINDOW_H (24 h) after that candle closes: when the last
           that could not be entered (no fill within the cap, book full, too small, ...) is retried at most every 60 s
           until it expires (4H_CANCEL "expired"). After a restart, a setup whose mid already traded while it was not
           watched is cancelled (no late entry).
-STOP      (30 Nov 2026) RETRACE_STOP_PCT (2%) from the entry until the 15m candle (UTC quarter-hour) holding the entry
+STOP      (4 Dec 2026) fixed RETRACE_STOP_PCT (2%) from the entry for the whole trade, 1R = that distance fixed at
+          entry; breakeven at RETRACE_BE_R (2R), from RETRACE_TRAIL_START_R (3R) the stop trails in whole R 1R behind.
+          The 15m entry-candle step below (30 Nov - 4 Dec 2026) only runs with RETRACE_15M_STOP=1 (default 0); it set
+          1R to entry -> the 15m stop, which could be ~0 (a +1307R BTC exit on 2 Dec): r_multiple now always uses
+          t["r_entry"], the R fixed at entry.
+          (30 Nov - 4 Dec 2026, RETRACE_15M_STOP=1) RETRACE_STOP_PCT (2%) from the entry until the 15m candle (UTC quarter-hour) holding the entry
           closes; then 1 tick below that candle's low (long) / above its high (short), unless that is further than 2%
           (then the 2% stop stays). Never further than 2%. 1R = entry -> that stop (fixed at the 15m close). Event
           STOP_SET. Before 30 Nov: fixed 2% (29 Nov) / 1.5% (28 Nov), 1R = that distance.
@@ -123,6 +128,7 @@ def load_cfg(env=None):
              be_r=f("RETRACE_BE_R", 2), trail_start_r=f("RETRACE_TRAIL_START_R", 3),
              check_delay=f("RETRACE_CHECK_DELAY_SEC", 8), poll_sec=f("RETRACE_POLL_SEC", 3),
              fetch_workers=int(f("RETRACE_FETCH_WORKERS", 4)), retry_sec=f("RETRACE_RETRY_SEC", 60),
+             stop_15m=str(e.get("RETRACE_15M_STOP", "0")).strip().lower() in ("1", "true", "yes", "on"),
              min_avg_body_pct=f("MIN_AVG_BODY_PCT", 0.003),
              exclude_pegged=frozenset(x.strip().upper() for x in str(e.get("EXCLUDE_PEGGED", DEFAULT_PEGGED)).split(",")
                                       if x.strip()))
@@ -197,8 +203,9 @@ class Retrace4h:
                 f"{c['min_avg_body_pct'] * 100:g}%) | 4h body > {c['big_x']:g}x the 24-candle average and >= "
                 f"{c['body_share'] * 100:g}% of the range; entry back at its 50% within {c['window_h']:g}h (cap "
                 f"{c['entry_cap_pct'] * 100:g}% past the mid) | stop {c['stop_pct'] * 100:g}%, 1R = {c['stop_pct'] * 100:g}%"
-                f" until the 15m entry candle closes, then 1 tick beyond it (max 2%), BE {c['be_r']:g}R, trail from "
-                f"{c['trail_start_r']:g}R, no target")
+                + (" until the 15m entry candle closes, then 1 tick beyond it (max 2%)" if c["stop_15m"] else
+                   " fixed for the whole trade") +
+                f", BE {c['be_r']:g}R, trail from {c['trail_start_r']:g}R, no target")
 
     def prods(self):
         """The universe without stablecoins / pegged tokens (EXCLUDE_PEGGED, base starting / ending with USD)."""
@@ -527,13 +534,14 @@ class Retrace4h:
              "loss_if_stopped_usd": round(loss_usd, 4), "loss_if_stopped_pct": round(loss_pct, 2),
              # 30 Nov 2026: 2% hard stop until the 15m candle (UTC quarter-hour) holding the entry closes, then 1 tick
              # beyond that candle's low / high, never further than 2% (stop_15m below); no BE / trail before that
-             "trail": False, "trail_r": 0, "stop_set": True, "touch_close": 0, "tc_low": entry, "tc_high": entry,
-             "stop15": {"close": (int(now) // P15M + 1) * P15M, "done": False},
-             "be_r": c["be_r"], "trail_start_r": c["trail_start_r"]}
+             "trail": not c["stop_15m"], "trail_r": 0, "stop_set": True, "touch_close": 0, "tc_low": entry,
+             "tc_high": entry, "be_r": c["be_r"], "trail_start_r": c["trail_start_r"]}
+        if c["stop_15m"]:                  # 30 Nov - 4 Dec 2026 only (RETRACE_15M_STOP=1)
+            t["stop15"] = {"close": (int(now) // P15M + 1) * P15M, "done": False}
         sig["taken"] = True
         R.record_leftover(b.book(BOOK), x["liq_capped"], free, info["margin"], sym, now)
         b.finish_entry(t, info, now)
-        t["risk0"] = r                     # 1R = 1.5% of the entry (the stop rounds to the tick)
+        t["risk0"] = t["r_entry"] = r      # 1R = 2% of the entry (the stop rounds to the tick), fixed at entry
         b.save_state()
 
     # ---- the 15m entry-candle stop (30 Nov 2026) ----
