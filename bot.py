@@ -241,8 +241,9 @@ def make_cfg():
         "enable_rsi1h": b("RSI1H_ENABLED", "0"),          # retired 29 Nov 2026 (books kept in state.json)
         # EMA20 PULLBACK (ema20.py, 28 Nov 2026): paper mode on Binance only; settings EMA20_* read by ema20.load_cfg
         "enable_ema20": b("EMA20_ENABLED", "0"),          # retired 29 Nov 2026 (books kept in state.json)
-        # 4H RETRACE LONG / SHORT (retrace4h.py, 28 Nov 2026): paper on Binance only; settings RETRACE_*
-        "enable_retrace": b("RETRACE_ENABLED", "1"),
+        # 4H RETRACE LONG / SHORT (retrace4h.py, 28 Nov 2026): paper on Binance only; settings RETRACE_*. Stopped for
+        # good on 4 Dec 2026 (books retired as "(v3)"); the code stays, RETRACE_ENABLED=1 would start it again
+        "enable_retrace": b("RETRACE_ENABLED", "0"),
         # 1H BREAKOUT / 1H BREAKDOWN (breakout1h.py, 29 Nov 2026): in the shared LONG BOOK / SHORT BOOK with 4H RETRACE;
         # off since 1 Dec 2026 (no ranges, no breaks), the books retired as "LONG BOOK (v1)" / "SHORT BOOK (v1)"
         "enable_bo1h": b("BO1H_ENABLED", "0"),
@@ -3331,6 +3332,11 @@ class Bot:
             bj_line += f"\n1H BREAKOUT: NOT started - paper mode on Binance only ({self.bo1h_refused})."
         if self.fib:
             bj_line += self.fib.startup_line()
+            try:                          # the excluded stablecoins / pegged tokens, as 4H RETRACE listed them
+                self.fib.prods()
+                bj_line += f"\nFIB 61.8 excluded as stablecoin / pegged: {', '.join(self.fib.pegged) or 'none'}"
+            except Exception:  # noqa: BLE001
+                log.exception("FIB 61.8 universe load at startup failed")
         elif self.fib_refused:
             bj_line += f"\nFIB 61.8: NOT started - paper mode on Binance only ({self.fib_refused})."
         if os.environ.get("ENABLE_BOOKJUMP", "").strip() == "1" and not c["enable_bookjump"]:

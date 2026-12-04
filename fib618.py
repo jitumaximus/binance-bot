@@ -2,8 +2,10 @@
 FIB 61.8 LONG / FIB 61.8 SHORT on Binance USDT-M perpetuals (4 Dec 2026). PAPER ONLY (refuses live, like rsi1h.py).
 Started by bot.py when FIB_ENABLED=1 (default) in paper mode on EXCHANGE=binance. Two own $100 books.
 
-UNIVERSE  the 4H RETRACE universe: TRADING USDT perpetuals with 24h quote volume >= $500k, stablecoins / pegged tokens
-          excluded (retrace4h EXCLUDE_PEGGED, base asset starting / ending with USD).
+UNIVERSE  TRADING USDT perpetuals with 24h quote volume >= $500k; stablecoins / pegged tokens excluded: by name
+          (retrace4h EXCLUDE_PEGGED, base asset starting / ending with USD; listed at startup and once a day,
+          FIB_EXCLUDED) and by behaviour: a break whose previous 24 4h candles (built from the 1h candles, UTC 4h)
+          average a body below MIN_AVG_BODY_PCT (0.3%) of the price is skipped (FIB_SKIP "pegged / too quiet").
 STRUCTURE 1h candles (UTC hours), checked FIB_CHECK_DELAY_SEC (8 s) after every 1h close on the candle that just closed
           (no late pick-up after a restart). Swing high = a 1h high above the highs of the 3 candles on each side
           (swing low: the mirror); a swing is known once the 3rd candle after it has closed (only confirmed swings).
@@ -46,7 +48,7 @@ NY = ZoneInfo("America/New_York")
 P1H, P5M = 3600, 300
 LONG_BOOK, SHORT_BOOK = "FIB 61.8 LONG", "FIB 61.8 SHORT"
 BOOKS = (LONG_BOOK, SHORT_BOOK)
-N_1H = 99                  # 1h candles per symbol and hour (limit < 100: weight 1): swings + ATR(14) warm-up
+N_1H = 110                 # 1h candles per symbol and hour: swings, ATR(14) warm-up, 24 complete 4h candles
 N_5M = 98                  # 5m candles per armed symbol: covers 8 h of missed checks
 SWING_N = 3
 ATR_N = 14
@@ -70,6 +72,8 @@ def load_cfg(env=None):
         except (TypeError, ValueError):
             return float(d)
     sizing = str(e.get("FIB_SIZING", "full")).strip().lower()
+    xc = X.load_cfg(env)                       # the 4H RETRACE stablecoin / pegged settings (EXCLUDE_PEGGED, MIN_AVG_BODY_PCT)
+    c.update(exclude_pegged=xc["exclude_pegged"], min_avg_body_pct=xc["min_avg_body_pct"])
     c.update(enabled=str(e.get("FIB_ENABLED", "1")).strip().lower() in ("1", "true", "yes", "on"),
              min_leg_atr=f("FIB_MIN_LEG_ATR", 5), expire_h=f("FIB_EXPIRE_H", 48),
              max_stop_pct=f("FIB_MAX_STOP_PCT", 0.02), stop_buffer=f("FIB_STOP_BUFFER_PCT", 0.001),
@@ -141,6 +145,28 @@ def find_break(c, side, min_leg_atr=5.0, n=SWING_N):
             "ok": leg >= min_leg_atr * a - 1e-12}
 
 
+def avg_body_4h(c, n=24):
+    """Average |close - open| / close of the last n complete UTC 4h candles built from the 1h candles c, or None."""
+    groups = {}
+    for x in c:
+        groups.setdefault(x["time"] // 14400, []).append(x)
+    full = [sorted(g, key=lambda x: x["time"]) for _, g in sorted(groups.items()) if len(g) == 4]
+    if len(full) < n:
+        return None
+    bodies = [abs(g[-1]["close"] - g[0]["open"]) / g[-1]["close"] for g in full[-n:] if g[-1]["close"] > 0]
+    return sum(bodies) / len(bodies) if bodies else None
+
+
+def scan_one(c, min_leg_atr=5.0):
+    """The hourly result for one symbol: its breaks on the last closed 1h candle, each with the 4h average body."""
+    out = [d for d in (find_break(c, "long", min_leg_atr), find_break(c, "short", min_leg_atr)) if d]
+    if out:
+        ab = avg_body_4h(c)
+        for d in out:
+            d["avg_body_4h_pct"] = ab
+    return out
+
+
 def step_5m(s, x):
     """One closed 5m candle x against an armed setup s (updated in place: the leg extends). Returns 'cancel', 'entry'
     or None."""
@@ -196,6 +222,7 @@ class Fib618:
         for k, v in (("armed", {}), ("last_hour", 0), ("last_bar", 0), ("universe", 0)):
             self.st.setdefault(k, v)
         self.own_prods, self.own_prods_ts = {}, 0.0
+        self.pegged, self.excluded_day = [], None
         self.hjob = self.mjob = None
         self.hpool = ThreadPoolExecutor(max_workers=1, thread_name_prefix="fib-1h")
         self.mpool = ThreadPoolExecutor(max_workers=1, thread_name_prefix="fib-5m")
@@ -229,15 +256,28 @@ class Fib618:
         if x is not None:
             p = x.prods()                                # already without stablecoins / pegged tokens
             if p:
+                self.pegged = x.pegged
                 return p
         if not self.own_prods or time.time() - self.own_prods_ts > 3600:
             try:
-                names = X.load_cfg()["exclude_pegged"]
-                self.own_prods = {s: p for s, p in R.Rsi1h.universe(self).items() if not X.is_pegged(s, names)}
+                names = self.c["exclude_pegged"]
+                uni = R.Rsi1h.universe(self)
+                self.pegged = sorted(s for s in uni if X.is_pegged(s, names))
+                self.own_prods = {s: p for s, p in uni.items() if s not in set(self.pegged)}
                 self.own_prods_ts = time.time()
             except Exception:  # noqa: BLE001
                 log.exception("FIB 61.8 universe load failed")
+        self.log_excluded()
         return self.own_prods
+
+    def log_excluded(self):
+        """At startup and once per IST day: the symbols left out as stablecoins / pegged tokens (by name)."""
+        day = datetime.now(IST).strftime("%Y-%m-%d")
+        if not self.own_prods or self.excluded_day == day:
+            return
+        self.excluded_day = day
+        log.info("FIB 61.8 excluded as stablecoin / pegged (%d): %s", len(self.pegged), ", ".join(self.pegged) or "none")
+        self.b.event("FIB_EXCLUDED", symbols=self.pegged, rule="EXCLUDE_PEGGED or base asset starting / ending with USD")
 
     def has_room(self, side):
         book = book_of(side)
@@ -317,8 +357,7 @@ class Fib618:
 
     def scan_1h(self, syms, hour):
         m = self.c["min_leg_atr"]
-        return self.fetch(syms, "1h", N_1H, hour, P1H,
-                          lambda c: [d for d in (find_break(c, "long", m), find_break(c, "short", m)) if d])
+        return self.fetch(syms, "1h", N_1H, hour, P1H, lambda c: scan_one(c, m))
 
     def fetch_5m(self, syms, bar):
         return self.fetch(syms, "5m", N_5M, bar, P5M)
@@ -326,7 +365,7 @@ class Fib618:
     # ---- hourly: breaks of structure ----
     def on_hour(self, now, hour, job):
         armed = self.st["armed"]
-        n_brk = n_arm = n_small = 0
+        n_brk = n_arm = n_small = n_quiet = 0
         vol = {s: (p or {}).get("vol24h") for s, p in (self.prods() or {}).items()}
         for sym, breaks in job["res"].items():
             for d in breaks:
@@ -337,6 +376,13 @@ class Fib618:
                     n_small += 1
                     continue
                 side, key = d["side"], f"{sym}|{d['side']}"
+                ab = d.get("avg_body_4h_pct")
+                if ab is not None and ab < self.c["min_avg_body_pct"]:
+                    n_quiet += 1                          # stablecoin / pegged by behaviour: never armed
+                    self.ev("FIB_SKIP", side, symbol=sym, leg_origin=d["origin"], leg_extreme=d["extreme"],
+                            reason=f"pegged / too quiet: average 4h body {ab * 100:.3f}% of the price < "
+                                   f"{self.c['min_avg_body_pct'] * 100:g}%")
+                    continue
                 l618, l786 = levels(side, d["origin"], d["extreme"])
                 self.ev("FIB_BREAK", side, symbol=sym, swing=d["swing"], swing_time=ist(d["swing_time"]),
                         break_time=ist(d["break_time"]), break_close=d["break_close"], leg_origin=d["origin"],
@@ -353,8 +399,9 @@ class Fib618:
                         level_618=l618, level_786=l786, expires=ist(a["expires"]))
         self.st.update(last_hour=hour, universe=job["n"])
         self.b.save_state()
-        log.info("FIB 61.8 %s close: %d symbols (%d errors) | breaks %d (%d below %gx ATR), armed %d new / %d now",
-                 hm(hour), job["n"], job["errors"], n_brk, n_small, self.c["min_leg_atr"], n_arm, len(armed))
+        log.info("FIB 61.8 %s close: %d symbols (%d errors) | breaks %d (%d below %gx ATR, %d too quiet), armed %d new"
+                 " / %d now", hm(hour), job["n"], job["errors"], n_brk, n_small, self.c["min_leg_atr"], n_quiet, n_arm,
+                 len(armed))
 
     def cancel(self, key, why, now, x=None):
         a = self.st["armed"].pop(key, None)
@@ -515,7 +562,7 @@ class Fib618:
                        "leg_origin": a["origin"], "leg_extreme": a["extreme"], "level_618": l618, "level_786": l786,
                        "leg_atr": round(a["leg_atr"], 2), "leg_pct": round(abs(a["extreme"] - a["origin"]) / a["origin"] * 100, 3),
                        "us_hours": us, "stop_basis": basis, "target_r": round(target_r, 2),
-                       "break_time": a["break_time"], "swing": a["swing"],
+                       "break_time": a["break_time"], "swing": a["swing"], "avg_body_4h_pct": a.get("avg_body_4h_pct"),
                        "target_qty": info["target_qty"], "impact_qty": info["impact_qty"], "sizing": c["sizing"],
                        "size_binding": info["binding"], "free_margin": round(free, 4), "equity": round(equity, 4)},
              "ob": None, "setup_time": a["break_time"], "opened_ts": int(now), "last_checked": int(now),

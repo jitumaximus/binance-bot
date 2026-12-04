@@ -260,7 +260,8 @@ class StartupLive(unittest.TestCase):
             b = bot.Bot(cfg)
         self.assertIsNone(b.rsi1h)
         self.assertIsNone(b.ema20)
-        self.assertIsNotNone(b.retrace)
+        self.assertIsNone(b.retrace)                                  # 4H RETRACE stopped for good (4 Dec 2026)
+        self.assertIsNotNone(b.fib)
         self.assertIsNone(b.bo1h)                                     # no ranges, no breaks
         b.state["exchange"] = "binance"
         b.state["books"] = {"EMA20 LONG": dict(b.new_book(80.0), retired_at="2026-11-29T14:10:26+05:30"),
@@ -269,10 +270,13 @@ class StartupLive(unittest.TestCase):
         b.tg.send = sent.append
         b.get_products = lambda force=False: [{"id": 1, "symbol": "BTCUSDT", "tick": 0.1, "cv": 0.001,
                                                "type": "perpetual_futures", "stock_token": False}]
+        b.fib.own_prods = {"BTCUSDT": {"id": 1}}                       # no network: the universe is already loaded
+        b.fib.own_prods_ts = 9e18
         b.startup()
-        self.assertEqual(b.book_names(), ["4H RETRACE LONG", "4H RETRACE SHORT", "FIB 61.8 LONG", "FIB 61.8 SHORT"])
+        self.assertEqual(b.book_names(), ["FIB 61.8 LONG", "FIB 61.8 SHORT"])
+        self.assertIn("FIB 61.8 excluded as stablecoin / pegged: ", sent[-1])
         self.assertIn("FIB 61.8 LONG / FIB 61.8 SHORT [PAPER]: ON", sent[-1])
-        self.assertIn("4H RETRACE LONG", sent[-1])
+        self.assertNotIn("4H RETRACE LONG", sent[-1])
         self.assertIn("up to 3 trades per book", sent[-1])
         self.assertNotIn("1H BREAKOUT", sent[-1])
         self.assertNotIn("LONG BOOK", sent[-1])

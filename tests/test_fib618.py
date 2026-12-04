@@ -113,6 +113,20 @@ class Rules(unittest.TestCase):
         self.assertEqual(F.BOOKS, ("FIB 61.8 LONG", "FIB 61.8 SHORT"))
 
 
+class Pegged(unittest.TestCase):
+    def test_avg_body_of_24_4h_candles_from_1h(self):
+        c = [{"time": T0 - (100 - i) * H, "open": 100.0, "high": 100.3, "low": 99.9,
+              "close": 100.2 if i % 4 == 3 else 100.05} for i in range(100)]
+        ab = F.avg_body_4h(c)                                         # each 4h candle: open 100 -> close 100.2
+        self.assertAlmostEqual(ab, 0.2 / 100.2, places=6)
+        self.assertIsNone(F.avg_body_4h(c[-60:]))                     # fewer than 24 complete 4h candles
+
+    def test_config_shares_the_pegged_settings(self):
+        c = F.load_cfg({})
+        self.assertEqual(c["min_avg_body_pct"], 0.003)
+        self.assertIn("PAXG", c["exclude_pegged"])
+
+
 class Live(unittest.TestCase):
     FIB_ENABLED = "1"
     ev = TR.Runner.ev
@@ -156,6 +170,25 @@ class Live(unittest.TestCase):
         self.arm()                                                       # a newer break replaces it
         self.assertEqual(self.ev("FIB_CANCEL")[-1]["reason"], "replaced by a newer break")
         self.assertEqual(len(self.f.st["armed"]), 1)
+
+    def test_quiet_coin_is_skipped_not_armed(self):
+        d = F.find_break(pump(112.0), "long")
+        d["avg_body_4h_pct"] = 0.0005                                    # 0.05% average 4h body: pegged
+        self.f.on_hour(d["break_time"] + 9, d["break_time"], {"res": {self.SYM: [d]}, "errors": 0, "n": 1})
+        self.assertEqual(self.f.st["armed"], {})
+        self.assertTrue(self.ev("FIB_SKIP")[-1]["reason"].startswith("pegged / too quiet: average 4h body 0.050%"))
+
+    def test_own_universe_without_stablecoins(self):
+        self.b.retrace = None                                            # 4H RETRACE off (the live setup)
+        self.fd.add("USDCUSDT", 23, 8_000_000, [])
+        self.fd.add("PAXGUSDT", 24, 7_000_000, [])
+        p = self.f.prods()
+        self.assertIn(self.SYM, p)
+        self.assertNotIn("USDCUSDT", p)
+        self.assertNotIn("PAXGUSDT", p)
+        self.f.prods()
+        ex = self.ev("FIB_EXCLUDED")
+        self.assertEqual((len(ex), ex[0]["symbols"]), (1, ["PAXGUSDT", "USDCUSDT"]))
 
     def test_small_leg_is_not_armed(self):
         self.arm(c=pump_with_leg_atr(4.0))
