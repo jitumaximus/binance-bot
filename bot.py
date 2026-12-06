@@ -2616,6 +2616,9 @@ class Bot:
             if t.get("trail") and not t.get("stop_set"):
                 t["tc_low"], t["tc_high"] = min(t["tc_low"], cd["low"]), max(t["tc_high"], cd["high"])
                 continue                        # R is only known once the touch candle has closed
+            if risk0(t) > 0:                      # 6 Dec 2026: best R since entry (dashboard, TRAIL events)
+                fav = (t["entry"] - cd["low"]) if short else (cd["high"] - t["entry"])
+                t["best_r"] = round(max(t.get("best_r") or 0.0, fav / risk0(t)), 4)
             if t.get("trail") and risk0(t) > 0:
                 fav = (t["entry"] - cd["low"]) if short else (cd["high"] - t["entry"])
                 r = int(math.floor(fav / risk0(t) + 1e-9))
@@ -2792,6 +2795,9 @@ class Bot:
         t["stop"] = round_tick(t["entry"] + sign * (r - 1) * risk0(t), t["tick"], "up" if sign > 0 else "down")
         t["trail_r"], t["be_moved"] = r, True
         self.save_state()
+        self.event("TRAIL", **({"book": t["book"], "strategy": t["strategy_name"]} if t.get("strategy_name") else {}),
+                   side=tside(t), symbol=t["symbol"], best_r=round(t.get("best_r") or r, 2), new_stop=t["stop"],
+                   locked_r=r - 1, orig_stop=t.get("orig_stop"))
         self.tg.send(f"TRAILING STOP [{tag(t)}] {t['symbol']} {tside(t).upper()}\nReached {r}R: stop moved to "
                      f"{fmt_price(t['stop'], t['tick'])} ({r - 1}R locked).")
 

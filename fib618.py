@@ -20,9 +20,14 @@ ENTRY     after every 5m close (+8 s): long = the first 5m candle with low <= th
           FIB_SKIP (no late entry; the setup ends either way). Cancelled (FIB_CANCEL) on a 5m close beyond the 100%
           level (long: below the leg low), FIB_EXPIRE_H (48 h) after the break, or when replaced.
 STOP      0.1% beyond the 78.6% level (long: 78.6% x 0.999), never more than FIB_MAX_STOP_PCT (2%) from the entry;
-          liquidation must be beyond the stop. No breakeven, no trail. 1R = entry -> stop at entry.
-TARGET    the leg's extreme at entry (long: the leg high), exit at market when touched (TARGET). Stops and target on
-          1-minute candles.
+          liquidation must be beyond the stop. 1R = entry -> stop at entry (r_entry, never changed).
+TARGET    (6 Dec 2026) the leg's extreme at entry (long: the leg high) or FIB_TARGET_MAX_R (5) R from the entry, whichever
+          is closer; exit at market when touched (TARGET).
+TRAIL     (6 Dec 2026) no breakeven. Once the best move reaches FIB_TRAIL_START_R (3) R the stop goes to entry +/- 2R, then
+          stays (floor(best R) - 1) R from the entry as the best move grows (4R -> 3R, 5R -> 4R ...); exit TRAIL_STOP.
+          Every move logs a TRAIL event (best R, new stop). Stops, trail and target on 1-minute candles. Trades opened
+          before 6 Dec get the same rules at startup (upgrade_open), from their best R since entry; one already past its
+          new stop (or target) exits at market.
 SIZE      FIB_SIZING=full (default): as the 4H RETRACE books (all free margin x 15 within the 0.05% impact limit, a 2nd /
           3rd trade only from an impact-capped entry's leftover, >= MIN_TRADE_MARGIN_PCT of the book, max 3, a coin
           never twice in the same book). FIB_SIZING=risk: margin x 15 sized so the stop loses FIB_RISK_PCT (3%) of the
@@ -31,6 +36,7 @@ LOG       events FIB_BREAK, FIB_ARMED, FIB_ENTRY (with the bot's ENTRY), FIB_CAN
           trades carry leg_atr and us_hours (09:30-16:00 New York, weekdays).
 """
 import csv
+import math
 import logging
 import os
 import threading
@@ -80,7 +86,8 @@ def load_cfg(env=None):
              sizing=sizing if sizing in ("full", "risk") else "full", risk_pct=f("FIB_RISK_PCT", 3) / 100,
              check_delay=f("FIB_CHECK_DELAY_SEC", 8), fetch_workers=int(f("FIB_FETCH_WORKERS", 4)),
              start_balance=f("FIB_START_BALANCE", 100), leverage=f("FIB_LEVERAGE", 15),
-             max_open=int(f("FIB_MAX_OPEN", 3)))
+             max_open=int(f("FIB_MAX_OPEN", 3)), target_max_r=f("FIB_TARGET_MAX_R", 5),
+             trail_start_r=f("FIB_TRAIL_START_R", 3))
     return c
 
 
@@ -196,6 +203,30 @@ def stop_for(side, entry, l786, tick, buffer=0.001, max_pct=0.02):
     return (s, "78.6%") if s <= cap else (cap, "2% cap")
 
 
+def target_for(side, entry, r, extreme, tick, max_r=5.0):
+    """(target, basis): the leg's extreme, or max_r R from the entry when that is closer."""
+    if side == "long":
+        cap = entry + max_r * r
+        return (R.round_tick(cap, tick, "down"), f"{max_r:g}R cap") if cap < extreme else (extreme, "leg extreme")
+    cap = entry - max_r * r
+    return (R.round_tick(cap, tick, "up"), f"{max_r:g}R cap") if cap > extreme else (extreme, "leg extreme")
+
+
+def best_r(side, entry, r, candles):
+    """The best favourable move since entry, in R, from candle highs (long) / lows (short)."""
+    if not r or not candles:
+        return 0.0
+    if side == "long":
+        return max(0.0, (max(c["high"] for c in candles) - entry) / r)
+    return max(0.0, (entry - min(c["low"] for c in candles)) / r)
+
+
+def trail_r(best, start_r=3.0):
+    """The whole R reached once the trail is on (stop then at (that - 1) R), else 0."""
+    k = int(math.floor(best + 1e-9))
+    return k if k >= start_r else 0
+
+
 def us_hours(ts):
     d = datetime.fromtimestamp(ts, NY)
     return d.weekday() < 5 and (9, 30) <= (d.hour, d.minute) < (16, 0)
@@ -224,6 +255,7 @@ class Fib618:
         self.own_prods, self.own_prods_ts = {}, 0.0
         self.pegged, self.excluded_day = [], None
         self.hjob = self.mjob = None
+        self.upgraded = False
         self.hpool = ThreadPoolExecutor(max_workers=1, thread_name_prefix="fib-1h")
         self.mpool = ThreadPoolExecutor(max_workers=1, thread_name_prefix="fib-5m")
         self.lock = threading.Lock()
@@ -249,7 +281,8 @@ class Fib618:
                 f"{c['max_open']} trades per book ({size}) | 1h break of a confirmed {SWING_N}-candle swing, leg >= "
                 f"{c['min_leg_atr']:g}x ATR(14); entry on a 5m close back beyond 61.8% within {c['level_cap'] * 100:g}%"
                 f" | stop {c['stop_buffer'] * 100:g}% beyond 78.6% (max {c['max_stop_pct'] * 100:g}%), target the leg's "
-                f"extreme, no BE / trail | setup ends on a 5m close beyond 100% or after {c['expire_h']:g}h")
+                f"extreme or {c['target_max_r']:g}R (closer), no BE, trail from {c['trail_start_r']:g}R (stop at "
+                f"best R - 1) | setup ends on a 5m close beyond 100% or after {c['expire_h']:g}h")
 
     def prods(self):
         x = getattr(self.b, "retrace", None)
@@ -294,6 +327,9 @@ class Fib618:
 
     # ---- schedule ----
     def tick(self, now, defer=False):
+        if not self.upgraded:
+            self.upgraded = True
+            self.upgrade_open(now)
         sigs = []
         hour = int(now) // P1H * P1H
         if hour != self.st["last_hour"] and now >= hour + self.c["check_delay"] and self.hjob is None:
@@ -535,6 +571,7 @@ class Fib618:
         cand["size"] = qty
         stop, basis = stop_for(side, entry, l786, tick, c["stop_buffer"], c["max_stop_pct"])
         r = abs(entry - stop)
+        target, target_basis = target_for(side, entry, r, a["extreme"], tick, c["target_max_r"])
         target_r = abs(target - entry) / r if r else 0.0
         liq = R.round_tick(R.liq_price(side, entry, lev, c["mmr"]), tick, "nearest")
         loss_usd, loss_pct = R.loss_if_stopped(side, qty, entry, stop, b.cfg["fee_pct_per_side"], equity)
@@ -548,7 +585,8 @@ class Fib618:
                     f"target {info['target_qty']:g} (risk {c['risk_pct'] * 100:g}%: margin ${budget:.2f} of free "
                     f"${free:.2f}, x {lev:g})")
         detail = (f"{leg_text(a)} | 5m close {level:g} back {where} 61.8% {hm(x['time'] + P5M)} | stop {stop:g} "
-                  f"({basis}, {r / entry * 100:.2f}%) | target {target:g} ({target_r:.1f}R) | US hours: "
+                  f"({basis}, {r / entry * 100:.2f}%) | target {target:g} ({target_r:.1f}R, {target_basis}) | trail from "
+                  f"{c['trail_start_r']:g}R | US hours: "
                   f"{'yes' if us else 'no'}"
                   f" | fill {qty:g}/{xe['qty_intended']:g} @ {entry:g} (ref {xe['entry_ref']:g}, cap {xe['entry_cap']:g}, "
                   f"{xe['entry_children']} IOC, slippage {xe['entry_slip_pct']:+.3f}% = ${xe['entry_slip_usd']:.4f}"
@@ -561,7 +599,7 @@ class Fib618:
              "extra": {"detail": detail, "level": level, "cap": cap, "r": r, "last_price": cand.get("ltp") or level,
                        "leg_origin": a["origin"], "leg_extreme": a["extreme"], "level_618": l618, "level_786": l786,
                        "leg_atr": round(a["leg_atr"], 2), "leg_pct": round(abs(a["extreme"] - a["origin"]) / a["origin"] * 100, 3),
-                       "us_hours": us, "stop_basis": basis, "target_r": round(target_r, 2),
+                       "us_hours": us, "stop_basis": basis, "target_r": round(target_r, 2), "target_basis": target_basis,
                        "break_time": a["break_time"], "swing": a["swing"], "avg_body_4h_pct": a.get("avg_body_4h_pct"),
                        "target_qty": info["target_qty"], "impact_qty": info["impact_qty"], "sizing": c["sizing"],
                        "size_binding": info["binding"], "free_margin": round(free, 4), "equity": round(equity, 4)},
@@ -569,9 +607,9 @@ class Fib618:
              "equity": equity, "protected": None, "stop_source": "fib", "exec": tx["exec"],
              "leverage": lev, "margin": info["margin"], "hard_stop": stop, "liq_price": liq,
              "loss_if_stopped_usd": round(loss_usd, 4), "loss_if_stopped_pct": round(loss_pct, 2),
-             # fixed stop and target: no breakeven, no trail
-             "trail": False, "trail_r": 0, "stop_set": True, "touch_close": 0, "tc_low": entry, "tc_high": entry,
-             "be_r": 0, "trail_start_r": 0}
+             # 6 Dec 2026: no breakeven; trail from trail_start_r (stop at floor(best R) - 1 R), target capped
+             "trail": True, "trail_r": 0, "stop_set": True, "touch_close": 0, "tc_low": entry, "tc_high": entry,
+             "be_r": 0, "trail_start_r": c["trail_start_r"], "best_r": 0.0, "exit_rules": 2}
         if c["sizing"] == "full":
             R.record_leftover(b.book(BOOK), xe["liq_capped"], free, info["margin"], sym, now)
         else:                                            # risk sizing: the unused margin stays tradable
@@ -580,8 +618,64 @@ class Fib618:
         t["risk0"] = t["r_entry"] = r                     # 1R = entry -> stop at entry, never changed
         b.save_state()
         self.ev("FIB_ENTRY", side, symbol=sym, entry=entry, level=level, stop=stop, stop_basis=basis, target=target,
-                target_r=round(target_r, 2), leg_atr=round(a["leg_atr"], 2), us_hours=us, margin_usd=round(info["margin"], 2))
+                target_r=round(target_r, 2), target_basis=target_basis, leg_atr=round(a["leg_atr"], 2), us_hours=us, margin_usd=round(info["margin"], 2))
         return None
+
+    # ---- 6 Dec 2026: the capped target and the trail for trades opened before ----
+    def upgrade_open(self, now):
+        """Once at startup: every open FIB trade without exit_rules 2 gets the 5R target cap, the trail (from its best R
+        since entry, on 1m candles) and no breakeven; one already past its new stop / target exits at market."""
+        b, c = self.b, self.c
+        for _, t in list(b.open_trades()):
+            if t.get("strategy") != "fib618" or t.get("exit_rules") == 2:
+                continue
+            try:
+                self.upgrade_one(t, now)
+            except Exception:  # noqa: BLE001
+                log.exception("FIB 61.8 exit-rule upgrade of %s failed", t.get("symbol"))
+
+    def candles_since(self, sym, start, now):
+        """Closed 1m candles from start to now (paged, 1499 per call)."""
+        out, end = [], int(now)
+        while True:
+            cs = [x for x in self.b.data.candles(sym, "1m", 1499, end) if start <= x["time"] and x["time"] + 60 <= now]
+            new = [x for x in cs if not out or x["time"] < out[0]["time"]]
+            out = new + out
+            if len(cs) < 1400 or not new:
+                return out
+            end = new[0]["time"] - 1
+
+    def upgrade_one(self, t, now):
+        b, c = self.b, self.c
+        side, sym, e, tick = t["side"], t["symbol"], t["entry"], t["tick"]
+        r = t.get("r_entry") or t.get("risk0")
+        ex = t.setdefault("extra", {})
+        old_tp, old_stop = t.get("tp"), t["stop"]
+        tp, basis = target_for(side, e, r, ex.get("leg_extreme") or old_tp, tick, c["target_max_r"])
+        cs = self.candles_since(sym, int(t["opened_ts"]) // 60 * 60, now)
+        best = best_r(side, e, r, cs)
+        t.update(tp=tp, trail=True, trail_start_r=c["trail_start_r"], be_r=0, best_r=round(best, 4), exit_rules=2,
+                 last_checked=int(now) // 60 * 60)
+        ex.update(target_basis=basis, target_r=round(abs(tp - e) / r, 2), orig_target=old_tp)
+        k = trail_r(best, c["trail_start_r"])
+        if k > t.get("trail_r", 0):
+            b.apply_trail(t, k)
+        b.save_state()
+        self.ev("FIB_EXIT_RULES", side, symbol=sym, entry=e, stop=t["stop"], orig_stop=t.get("orig_stop"),
+                target=tp, orig_target=old_tp, best_r=round(best, 2), trail_r=t.get("trail_r", 0))
+        log.info("FIB 61.8 %s %s: target %s -> %s (%s), best %.2fR, stop %s -> %s", sym, side, old_tp, tp, basis, best,
+                 old_stop, t["stop"])
+        px = b.last_price(sym)
+        if not px:
+            return
+        short = side == "short"
+        if (px >= t["stop"]) if short else (px <= t["stop"]):
+            why = "TRAIL_STOP" if t.get("trail_r") else "STOP_LOSS"
+        elif (px <= tp) if short else (px >= tp):
+            why = "TARGET"
+        else:
+            return
+        b.close_trade(t, {"reason": why, "price": px, "ts": int(now), "estimated": False})
 
     # ---- candidates.csv ----
     def candidate(self, a, x, now, taken, reason, cand=None):
