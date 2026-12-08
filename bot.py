@@ -112,6 +112,7 @@ import breakout1h
 import execution
 import ema20
 import fib618
+import nse4
 import retrace4h
 import rsi1h
 
@@ -125,8 +126,8 @@ ARM = ARM_TF.upper()
 BOOKS = ((f"{ARM} RSI SHORT", f"{ARM} RSI LONG", "1H BREAKOUT", "1H BREAKDOWN", "POC RETURN") + rsi1h.BOOKS + ema20.BOOKS
          + retrace4h.BOOKS + fib618.BOOKS)
 # strategies of the six $100 books (28 Nov 2026): margin %, setup detail in trades.csv / ENTRY, /status lines
-BOOK_STRATS = ("rsi1h", "ema20", "retrace4h", "bo1h", "fib618")
-SLOT_BOOKS = retrace4h.BOOKS + fib618.BOOKS          # books with up to N trade slots (book_line "N of 3")
+BOOK_STRATS = ("rsi1h", "ema20", "retrace4h", "bo1h", "fib618", "nse4")
+SLOT_BOOKS = retrace4h.BOOKS + fib618.BOOKS + nse4.BOOKS          # books with up to N trade slots (book_line "N of 3")
 
 
 def tag(t):
@@ -248,7 +249,11 @@ def make_cfg():
         # off since 1 Dec 2026 (no ranges, no breaks), the books retired as "LONG BOOK (v1)" / "SHORT BOOK (v1)"
         "enable_bo1h": b("BO1H_ENABLED", "0"),
         # FIB 61.8 LONG / SHORT (fib618.py, 4 Dec 2026): own $100 books, paper on Binance only; settings FIB_*
-        "enable_fib": b("FIB_ENABLED", "1"),
+        "enable_fib": b("FIB_ENABLED", "0"),                # 8 Dec 2026: retired (default off)
+        # NSE4 (nse4.py, 8 Dec 2026): 1H BREAKOUT / 1H BREAKDOWN / 2H RSI SHORT / 2H RSI LONG as in the fyers-bot,
+        # own $100 books, paper on Binance only; settings NSE4_*. Same book names as the old Delta strategies above:
+        # with NSE4 on, ENABLE_SHORT / ENABLE_LONG / ENABLE_BREAKOUT / ENABLE_BREAKDOWN are forced off.
+        "enable_nse4": b("NSE4_ENABLED", "1"),
         "poc_away_pct": f("POC_AWAY_PCT", 2.0),            # top coins (POC_MAJORS)
         "poc_away_other_pct": f("POC_AWAY_OTHER_PCT", 5.0),  # every other coin (stock/ETF tokens use 2%)
         "poc_majors": lst("POC_MAJORS") or [x + ("USDT" if exchange == "binance" else "USD") for x in
@@ -1150,6 +1155,17 @@ class Bot:
                 cfg["enable_fib"] = False
             else:
                 self.fib = fib618.Fib618(self)
+        self.nse4, self.nse4_refused = None, ""     # NSE4: the four fyers-bot books (nse4.py, own books)
+        if cfg.get("enable_nse4"):
+            self.nse4_refused = rsi1h.refuse_reason(cfg)
+            if self.nse4_refused:
+                cfg["enable_nse4"] = False
+            else:
+                for k in ("enable_short", "enable_long", "enable_breakout", "enable_breakdown"):
+                    if cfg.get(k):
+                        log.warning("%s ignored: NSE4 uses the book names 2H RSI SHORT / LONG, 1H BREAKOUT / BREAKDOWN", k)
+                    cfg[k] = False
+                self.nse4 = nse4.Nse4(self)
         self.migrate_trades_header()
 
     def migrate_trades_header(self):
@@ -1314,7 +1330,9 @@ class Bot:
 
     def enabled_books(self):
         c = self.cfg
-        return [n for n, on in zip(BOOKS, (c["enable_short"], c["enable_long"], c["enable_breakout"], c["enable_breakdown"],
+        x = c.get("enable_nse4")                             # 8 Dec 2026: the NSE4 books share the old names
+        return [n for n, on in zip(BOOKS, (c["enable_short"] or x, c["enable_long"] or x, c["enable_breakout"] or x,
+                                         c["enable_breakdown"] or x,
                                          c["enable_poc"], c.get("enable_rsi1h"), c.get("enable_rsi1h"),
                                          c.get("enable_ema20"), c.get("enable_ema20"),
                                          c.get("enable_retrace"), c.get("enable_retrace"),
@@ -2462,6 +2480,23 @@ class Bot:
                    orderbook=t.get("ob"), **({"execution": t["exec"]} if t.get("exec") else {}),
                    **({"setup": t["extra"].get("detail")} if t.get("strategy") in BOOK_STRATS else {}))
         fmt = lambda x: fmt_price(x, t["tick"])  # noqa: E731
+        if t.get("strategy") == "nse4":
+            x = t["extra"]
+            r = abs(t["entry"] - t["stop"])
+            self.tg.send(
+                f"{tside(t).upper()} ENTERED [{tag(t)}] [{c['mode']}]\n{t['symbol']}\n"
+                f"Entry: {fmt(t['entry'])}\n"
+                + (f"{execution.entry_text(t['exec'], fmt)}\n" if t.get("exec") else "") +
+                f"Stop: {fmt(t['stop'])} ({x['stop_basis']}, {r / t['entry'] * 100:.2f}%, "
+                f"{t['loss_if_stopped_pct']:.1f}% of {bk}'s ${eq:.2f}, fees incl.) | 1R = {r:.6g}\n"
+                + (f"Target: {fmt(t['tp'])} (2R), stop to entry at {t['be_r']:g}R\n" if t.get("tp") else
+                   f"Target: none - stop to entry at {t['be_r']:g}R, trailing in whole R from {t['trail_start_r']:g}R\n") +
+                f"Size: {t['contracts'] * t['cv']:g} (~${t['notional']:.0f} notional), {t['leverage']:g}x isolated, "
+                f"margin ${t['margin']:.2f} | liquidation {fmt(t['liq_price'])}\n"
+                f"US hours: {'yes' if x.get('us_hours') else 'no'}\n"
+                f"{self.book_line(bk)}\n"
+                f"{x['detail']}\nNo real order placed (paper mode).")
+            return
         if t.get("strategy") == "fib618":
             x = t["extra"]
             self.tg.send(
@@ -2850,7 +2885,7 @@ class Bot:
                 if t.get("strategy") == "rsi1h" and t["mode"] == "PAPER":
                     self.manage_rsi1h_paper(t, now)
                     continue
-                if t.get("strategy") in ("ema20", "retrace4h", "bo1h", "fib618") and t["mode"] == "PAPER":
+                if t.get("strategy") in ("ema20", "retrace4h", "bo1h", "fib618", "nse4") and t["mode"] == "PAPER":
                     self.manage_ema20_paper(t, now)
                     continue
                 self.manage_open_trade(t, now)
@@ -2884,7 +2919,7 @@ class Bot:
         if res:
             if res["reason"] == "STOP_LOSS" and t.get("stop_source") == "hard":
                 res["reason"] = "HARD_STOP"
-            if res["reason"] == "TAKE_PROFIT" and t.get("strategy") == "fib618":
+            if res["reason"] == "TAKE_PROFIT" and t.get("strategy") in ("fib618", "nse4"):
                 res["reason"] = "TARGET"                          # FIB 61.8: the leg's extreme
             self.close_trade(t, res)
 
@@ -2952,6 +2987,11 @@ class Bot:
         book["trades"] += 1
         book["wins"] += int(net > 0)
         self.drop_trade(bk, t)
+        if t.get("strategy") == "nse4" and self.nse4:
+            try:
+                self.nse4.on_close(t, res)                          # 2H RSI SHORT cooldown, daily loss limit notice
+            except Exception:  # noqa: BLE001
+                log.exception("NSE4 close hook failed")
         self.save_state()
         fmt = lambda x: fmt_price(x, t["tick"])  # noqa: E731
         xx = self.exit_exec(t, res)
@@ -2984,7 +3024,7 @@ class Bot:
                            + [ee.get(k, "") for k in ("entry_spread", "entry_spread_pct")]
                            + ["" if pnl_pct_m is None else round(pnl_pct_m, 2)]
                            + [t.get("strategy_name") or ""]
-                           + [(t.get("extra") or {}).get(k, "") if t.get("strategy") == "fib618" else ""
+                           + [(t.get("extra") or {}).get(k, "") if t.get("strategy") in ("fib618", "nse4") else ""
                               for k in ("leg_atr", "us_hours")])
                           if self.rsi1h or t.get("strategy") in BOOK_STRATS else []))
         d = book["day"].get(dk, {})
@@ -3019,7 +3059,8 @@ class Bot:
         """Equity (cash + margin in open trades), cash (free margin), realised P&L since the book started, open trades."""
         b, trades = self.book(n), self.book_trades(n)
         mx = (self.retrace.c["max_open"] if self.retrace and n in retrace4h.BOOKS else
-              self.fib.c["max_open"] if self.fib and n in fib618.BOOKS else None)
+              self.fib.c["max_open"] if self.fib and n in fib618.BOOKS else
+              self.nse4.c["max_open"] if self.nse4 and n in nse4.BOOKS else None)
         return (f"{n}: equity ${b['balance']:.2f} | cash ${self.free_margin(n):.2f} | P&L ${b['balance'] - b['start']:+.2f} "
                 f"(start ${b['start']:.2f}) | {len(trades)}{f' of {mx}' if mx else ''} trade(s) open")
 
@@ -3080,6 +3121,8 @@ class Bot:
             lines += [""] + self.bo1h.status_lines()
         if self.fib:
             lines += [""] + self.fib.status_lines()
+        if self.nse4:
+            lines += [""] + self.nse4.status_lines()
         if self.bj:
             lines += ["", self.bj.status_text()]
         return "\n".join(x for x in lines if x is not None)
@@ -3295,10 +3338,10 @@ class Bot:
             self.rsi1h.ensure_books()                    # $100 each, before init_books (which would fund from POC)
             self.rsi1h.ensure_trades_header()
             self.rsi1h.ensure_cand_header()
-        for st in (self.ema20, self.retrace, self.bo1h, self.fib):
+        for st in (self.ema20, self.retrace, self.bo1h, self.fib, self.nse4):
             if st:
                 st.ensure_books()                        # $100 each, never funded from another book
-        if not self.rsi1h and (self.ema20 or self.retrace or self.bo1h or self.fib):
+        if not self.rsi1h and (self.ema20 or self.retrace or self.bo1h or self.fib or self.nse4):
             # 29 Nov 2026: 1H RSI retired; its header helpers only need the bot and the column lists
             hdr = types.SimpleNamespace(b=self, TRADE_HEAD=rsi1h.Rsi1h.TRADE_HEAD, TRADE_TAIL=rsi1h.Rsi1h.TRADE_TAIL)
             rsi1h.Rsi1h.ensure_trades_header(hdr)
@@ -3345,6 +3388,10 @@ class Bot:
                 log.exception("FIB 61.8 universe load at startup failed")
         elif self.fib_refused:
             bj_line += f"\nFIB 61.8: NOT started - paper mode on Binance only ({self.fib_refused})."
+        if self.nse4:
+            bj_line += self.nse4.startup_line()
+        elif self.nse4_refused:
+            bj_line += f"\nNSE4 books: NOT started - paper mode on Binance only ({self.nse4_refused})."
         if os.environ.get("ENABLE_BOOKJUMP", "").strip() == "1" and not c["enable_bookjump"]:
             log.info("ENABLE_BOOKJUMP=1 in .env is ignored: BOOK JUMP is retired (BJ_ENABLED=1 would start it)")
         log.info("Books running: %s%s", ", ".join(self.enabled_books()),
@@ -3352,7 +3399,7 @@ class Bot:
         # the old single-strategy lines (POC era); left out when only the 4H RETRACE books run (1 Dec 2026: they said
         # "one position at a time per strategy", the books now hold up to 3)
         legacy = c["enable_poc"] or c["enable_short"] or c["enable_long"] or c["enable_breakout"] or \
-            not ((self.retrace or self.fib) and set(self.book_names()) <= set(SLOT_BOOKS))
+            not ((self.retrace or self.fib or self.nse4) and set(self.book_names()) <= set(SLOT_BOOKS))
         legacy_txt = (
             self.strategy_desc() + "\nOne position at a time per strategy; a coin is held by one strategy at most"
             + (f" | stop to entry at +{c['be_trigger_r']:g}R" if c["be_trigger_r"] > 0 else "")
@@ -3374,6 +3421,10 @@ class Bot:
         self.event("STARTED", mode=c["mode"], instruments=len(prods), equity_usd=round(eq, 2),
                    short=c["enable_short"], long=c["enable_long"], breakout=c["enable_breakout"],
                    session=c["session"], books={n: self.book(n)["balance"] for n in self.book_names()})
+        ann = self.state.pop("announce", None)                  # 8 Dec 2026: one line set by tools/reset_books.py
+        if ann:
+            self.save_state()
+            self.tg.send(ann)
         if self.bj:
             self.bj.start()
 
@@ -3406,6 +3457,11 @@ class Bot:
                 self.ema20.tick(now)
             except Exception:  # noqa: BLE001
                 log.exception("EMA20 tick failed")
+        if self.nse4:
+            try:
+                self.nse4.tick(now)
+            except Exception:  # noqa: BLE001
+                log.exception("NSE4 tick failed")
         # shared books (29 Nov 2026): both strategies' signals of this tick run together, highest 24h volume first
         sigs = []
         for st, name in ((self.retrace, "4H RETRACE"), (self.bo1h, "1H BREAKOUT"), (self.fib, "FIB 61.8")):

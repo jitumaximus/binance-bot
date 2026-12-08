@@ -84,7 +84,10 @@ CAND_COLS = ["time", "bot", "book", "symbol", "side", "check", "taken", "reason"
              # shared books (29 Nov 2026): the strategy inside the book (book = LONG BOOK / SHORT BOOK)
              "strategy",
              # FIB 61.8 (4 Dec 2026): the levels of the leg at the check, its target (the extreme), leg in ATR
-             "level_618", "level_786", "target", "leg_atr", "us_hours"]
+             "level_618", "level_786", "target", "leg_atr", "us_hours",
+             # NSE4 (8 Dec 2026): 1H range span, trend-day check at entry (day open vs the day's low / high since
+             # 09:30 New York), how the stop was set (candle / min 0.5% / 2% cap)
+             "range_pct", "trend_day", "open_gap_pct", "day_open", "stop_basis"]
 
 
 def load_cfg(env=None):

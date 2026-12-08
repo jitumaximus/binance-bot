@@ -243,15 +243,15 @@ class SharedBooks(unittest.TestCase):
 
 
 class StartupLive(unittest.TestCase):
-    """The bot as the live .env starts it (no BO1H_ENABLED / RSI1H_ENABLED / EMA20_ENABLED / FIB_ENABLED keys): the
-    two 4H RETRACE books (1 Dec 2026) and the two FIB 61.8 books (4 Dec 2026). 29 Nov 2026: the first shared-books deploy crashed in startup (trades.csv header)."""
-    def test_starts_with_only_the_4h_retrace_books(self):
+    """The bot as the live .env starts it (8 Dec 2026: FIB_ENABLED=0, no NSE4_ENABLED key): the four NSE4 books.
+    29 Nov 2026: the first shared-books deploy crashed in startup (trades.csv header)."""
+    def test_starts_with_only_the_nse4_books(self):
         import tempfile
         from unittest import mock
         import bot
         env = {"EXCHANGE": "binance", "DRY_RUN": "1", "ENABLE_POC": "0", "ENABLE_SHORT": "0", "ENABLE_LONG": "0",
-               "ENABLE_BREAKOUT": "0", "START_CAPITAL_INR": "11890", "USD_INR_RATE": "85"}
-        clear = ("RSI1H_ENABLED", "EMA20_ENABLED", "RETRACE_ENABLED", "BO1H_ENABLED", "FIB_ENABLED")
+               "ENABLE_BREAKOUT": "0", "START_CAPITAL_INR": "11890", "USD_INR_RATE": "85", "FIB_ENABLED": "0"}
+        clear = ("RSI1H_ENABLED", "EMA20_ENABLED", "RETRACE_ENABLED", "BO1H_ENABLED", "NSE4_ENABLED")
         with mock.patch.dict(os.environ, env):
             for k in clear:
                 os.environ.pop(k, None)
@@ -261,27 +261,28 @@ class StartupLive(unittest.TestCase):
         self.assertIsNone(b.rsi1h)
         self.assertIsNone(b.ema20)
         self.assertIsNone(b.retrace)                                  # 4H RETRACE stopped for good (4 Dec 2026)
-        self.assertIsNotNone(b.fib)
-        self.assertIsNone(b.bo1h)                                     # no ranges, no breaks
+        self.assertIsNone(b.fib)                                      # FIB 61.8 retired (8 Dec 2026)
+        self.assertIsNone(b.bo1h)
+        self.assertIsNotNone(b.nse4)
         b.state["exchange"] = "binance"
-        b.state["books"] = {"EMA20 LONG": dict(b.new_book(80.0), retired_at="2026-11-29T14:10:26+05:30"),
+        b.state["books"] = {"FIB 61.8 LONG": dict(b.new_book(87.2), retired_at="2026-12-08T15:30:00+05:30"),
                             "LONG BOOK (v1)": dict(b.new_book(92.2), retired_at="2026-12-01T19:30:00+05:30")}
+        b.state["announce"] = "08 Dec 2026 16:00 IST: new books ..."
         sent = []
         b.tg.send = sent.append
         b.get_products = lambda force=False: [{"id": 1, "symbol": "BTCUSDT", "tick": 0.1, "cv": 0.001,
                                                "type": "perpetual_futures", "stock_token": False}]
-        b.fib.own_prods = {"BTCUSDT": {"id": 1}}                       # no network: the universe is already loaded
-        b.fib.own_prods_ts = 9e18
         b.startup()
-        self.assertEqual(b.book_names(), ["FIB 61.8 LONG", "FIB 61.8 SHORT"])
-        self.assertIn("FIB 61.8 excluded as stablecoin / pegged: ", sent[-1])
-        self.assertIn("FIB 61.8 LONG / FIB 61.8 SHORT [PAPER]: ON", sent[-1])
-        self.assertNotIn("4H RETRACE LONG", sent[-1])
-        self.assertIn("up to 3 trades per book", sent[-1])
-        self.assertNotIn("1H BREAKOUT", sent[-1])
-        self.assertNotIn("LONG BOOK", sent[-1])
-        self.assertNotIn("One position at a time", sent[-1])               # the old POC-era lines are left out
+        self.assertEqual(b.book_names(), ["2H RSI SHORT", "2H RSI LONG", "1H BREAKOUT", "1H BREAKDOWN"])
+        self.assertEqual([b.book(n)["balance"] for n in b.book_names()], [100.0] * 4)
+        start = next(m for m in sent if m.startswith("Bot started"))
+        self.assertIn("NSE4 books [PAPER]: 1H BREAKOUT, 1H BREAKDOWN, 2H RSI SHORT, 2H RSI LONG - $100 each, 5x", start)
+        self.assertNotIn("FIB 61.8", start)
+        self.assertNotIn("One position at a time", start)               # the old POC-era lines are left out
+        self.assertEqual(sent[-1], "08 Dec 2026 16:00 IST: new books ...")   # the one-line announcement, once
+        self.assertNotIn("announce", b.state)
         self.assertNotIn("Breakout ranges armed", b.status_text())
+        self.assertIn("NSE4: universe 0", b.status_text())
         with open(b.trades_file) as fh:
             self.assertTrue(fh.readline().rstrip().endswith("strategy_name,leg_atr,us_hours"))
 
