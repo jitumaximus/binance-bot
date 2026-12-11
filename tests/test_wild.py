@@ -86,27 +86,28 @@ def make(cfg=None):
 
 
 class TargetMaths(unittest.TestCase):
-    def test_legs_total_2_25x_each_and_wild_net_minus_6pct(self):
+    def test_after_netting_long_short_2_25x_each_gross_4_5x_wild_net_minus_7_5pct(self):
         uni = [f"C{i}USDT" for i in range(150)]
         wild = uni[:30]
+        self.assertAlmostEqual(W.leg_x(150, 30, 4.5), 2.8125)
         t = W.targets(1000.0, uni, wild, 4.5)
         self.assertEqual(len(t), 150)
-        long_leg = 2.25 * 1000 / 150 * 150
-        short_leg = 2.25 * 1000 / 30 * 30
-        self.assertAlmostEqual(long_leg, 2250.0)
-        self.assertAlmostEqual(short_leg, 2250.0)
         for s in wild:
-            self.assertAlmostEqual(t[s], -60.0)                       # -7.5% + 1.5% = -6% of E
+            self.assertAlmostEqual(t[s], -75.0)                       # +1.875% - 9.375% = -7.5% of E
         for s in uni[30:]:
-            self.assertAlmostEqual(t[s], 15.0)                        # +1.5% of E
+            self.assertAlmostEqual(t[s], 18.75)                       # +1.875% of E
         longs = sum(v for v in t.values() if v > 0)
         shorts = -sum(v for v in t.values() if v < 0)
-        self.assertAlmostEqual(longs, shorts)                         # market-neutral after netting: 1.8 x E each
+        self.assertAlmostEqual(longs, 2250.0)                         # 2.25 x E after netting
+        self.assertAlmostEqual(shorts, 2250.0)
+        self.assertAlmostEqual(longs + shorts, 4500.0)                # gross 4.5 x E
         self.assertAlmostEqual(sum(t.values()), 0.0)
 
     def test_targets_scale_with_equity(self):
         t = W.targets(2345.0, ["A", "B", "C", "D", "E"], ["A"], 4.5)
-        self.assertAlmostEqual(t["A"], 2345 * (2.25 / 5 - 2.25))
+        L = 2.25 / (1 - 1 / 5)
+        self.assertAlmostEqual(t["A"], 2345 * (L / 5 - L))
+        self.assertAlmostEqual(sum(v for v in t.values() if v > 0), 2.25 * 2345)
         self.assertAlmostEqual(sum(t.values()), 0.0)
 
 
@@ -323,8 +324,8 @@ class Rebalance(unittest.TestCase):
         self.assertNotIn("DELUSDT", p["universe"])
         self.assertEqual(p["universe"][0], "C159USDT")                # highest volume first
         self.assertEqual(p["wild"], [f"C{i:03d}USDT" for i in range(159, 129, -1)])
-        self.assertAlmostEqual(p["targets"]["C159USDT"], -60.0)
-        self.assertAlmostEqual(p["targets"]["C020USDT"], 15.0)
+        self.assertAlmostEqual(p["targets"]["C159USDT"], -75.0)
+        self.assertAlmostEqual(p["targets"]["C020USDT"], 18.75)
         self.assertAlmostEqual(sum(p["targets"].values()), 0.0)
 
     def test_full_rebalance_reaches_targets_and_logs(self):
@@ -345,7 +346,7 @@ class Rebalance(unittest.TestCase):
         gross, net, nl, ns = w.exposure()
         self.assertEqual((nl, ns), (120, 30))
         self.assertLess(abs(net), 2.0)                                # step rounding only
-        self.assertAlmostEqual(gross, 3600, delta=5)                  # 1.8 x E per side after netting
+        self.assertAlmostEqual(gross, 4500, delta=6)                  # 2.25 x E per side after netting
         with open(os.path.join(w.dir, "decisions.csv")) as fh:
             rows = list(csv.DictReader(fh))
         self.assertEqual(len(rows), 150)
@@ -354,6 +355,38 @@ class Rebalance(unittest.TestCase):
         self.assertIn("30 short", self.b.sent[-1])
         self.assertFalse(w.due(NOW + 3600))                           # once a day
         self.assertTrue(w.due(NOW + 86_400))
+
+    def test_same_list_resize_keeps_the_list_and_the_day(self):
+        w, fd = self.w, self.b.data
+        fd.bt = {s: (m * 0.999, m * 1.001) for s, m in fd.marks.items()}
+        fd.books = {s: ([(m * 0.999, 1e6)], [(m * 1.001, 1e6)]) for s, m in fd.marks.items()}
+        w.st["universe"] = [f"C{i:03d}USDT" for i in range(150)]
+        w.st["wild"] = [f"C{i:03d}USDT" for i in range(30)]           # an older list, not today's ranking
+        w.st["last_rebalance"] = {"ts": NOW - 600, "latest_day": "2026-12-10"}
+        w.st["day"] = {"key": "x", "e0": 1000.0, "fees": 0.0, "funding": 0.0}
+        for s in w.st["universe"]:                                     # held at the old 15 / -60 sizes
+            q = (-60.0 if s in w.st["wild"] else 15.0) / fd.marks[s]
+            w.st["pos"][s] = {"qty": q, "avg": fd.marks[s], "since": 0}
+        w.st["resize_same_list"] = True
+        w.tick(NOW)
+        while w.job is not None and not w.job.get("done"):
+            import time as _t
+            _t.sleep(0.01)
+        self.b.last = {s: m * 0.99 for s, m in fd.marks.items()}
+        w.tick(NOW + 1)                                               # starts the orders
+        for o in w.st["orders"]:
+            if o["qty"] < 0:
+                self.b.last[o["symbol"]] = fd.marks[o["symbol"]] * 1.01
+        w.work_orders(NOW + 2, force=False)
+        w.work_orders(NOW + 700)
+        self.assertNotIn("resize_same_list", w.st)
+        self.assertEqual(w.st["wild"][0], "C000USDT")                  # the stored list, not re-ranked
+        self.assertEqual(w.st["day"]["key"], "x")                      # no new day row
+        self.assertFalse(os.path.exists(os.path.join(w.dir, "daily.csv")))
+        gross, net, nl, ns = w.exposure()
+        self.assertAlmostEqual(gross, 4500, delta=6)
+        self.assertIn("resized", self.b.sent[-1])
+        self.assertFalse(w.due(NOW + 3600))
 
     def test_incomplete_data_skips_the_day_with_an_alert(self):
         fd = self.b.data

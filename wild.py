@@ -10,8 +10,10 @@ Rules (backtested in trading-lab, 24 May - 19 Nov 2026):
   at least 15 closed daily candles.
 - Signal: standard deviation (sample, ddof 1) of the last 14 daily close-to-close returns, latest closed day
   included. WILD = the 30 highest.
-- Targets (E = balance + unrealised P&L at rebalance time, gross 4.5 x E): every WILD coin short 2.25 x E / 30,
-  every universe coin (WILD included) long 2.25 x E / 150, netted per coin (a WILD coin = short 6% of E).
+- Targets (E = balance + unrealised P&L at rebalance time): every universe coin (WILD included) long
+  2.8125 x E / 150 (1.875% of E), every WILD coin also short 2.8125 x E / 30 (9.375%), netted per coin: a WILD
+  coin = short 7.5% of E; long = short = 2.25 x E after netting, gross 4.5 x E (11 Dec 2026 fix: legs of
+  2.25 x E each had netted to 3.6x).
 - An adjustment below $5 or below 10% of the coin's target notional is skipped; a coin that left is always closed.
 - Paper execution with order-book logic: post-only limit at our best price (buy at the best bid, sell at the best
   ask), filled when the last trade price goes through it; repriced to the new best price every 30 s; after 10 min
@@ -119,18 +121,32 @@ def rank_universe(days, top_n=150, min_days=15, rank_days=7, vol_days=14):
     return rows[:top_n]
 
 
+def leg_x(n_uni, n_wild, gross=4.5):
+    """each leg's size (x E) before netting so that, after netting, long total = short total = gross / 2 x E.
+    Every universe coin is long L/n_uni and every WILD coin also short L/n_wild; the n_wild WILD coins' longs
+    cancel L x n_wild/n_uni of each side, so L = gross / 2 / (1 - n_wild / n_uni): 2.8125 for 4.5x, 150 and 30.
+    (11 Dec 2026: the first version used L = gross / 2, which netted to 3.6x.)"""
+    if not n_uni:
+        return 0.0
+    keep = 1 - n_wild / n_uni if n_wild else 1.0
+    return gross / 2 / keep if keep > 0 else 0.0
+
+
 def targets(equity, universe, wild, gross=4.5):
-    """{symbol: target net notional in USD (+ long, - short)}: longs gross/2 x E spread over the universe,
-    shorts gross/2 x E spread over the WILD coins, netted per coin"""
+    """{symbol: target net notional in USD (+ long, - short)}: every universe coin long L x E / n_uni, every WILD
+    coin also short L x E / n_wild (L = leg_x), netted per coin. With 150 / 30 and 4.5x: +1.875% of E per coin,
+    a WILD coin -7.5% of E; long = short = 2.25 x E after netting, gross 4.5 x E."""
     t = {s: 0.0 for s in universe}
+    wild_in = [s for s in wild if s in t]
+    L = leg_x(len(universe), len(wild_in), gross)
     if universe:
-        each_long = gross / 2 * equity / len(universe)
+        each_long = L * equity / len(universe)
         for s in universe:
             t[s] += each_long
-    if wild:
-        each_short = gross / 2 * equity / len(wild)
-        for s in wild:
-            t[s] = t.get(s, 0.0) - each_short
+    if wild_in:
+        each_short = L * equity / len(wild_in)
+        for s in wild_in:
+            t[s] -= each_short
     return t
 
 
@@ -366,6 +382,11 @@ class Wild:
             return
         if s["paused"] or s["orders"] or self.b.state.get("paused") or now < self._retry_after:
             return
+        if s.get("resize_same_list") and s.get("universe"):
+            # one extra rebalance on the stored universe / WILD list (no new ranking), e.g. after a sizing change
+            self.job = {"started": now, "same_list": True}
+            threading.Thread(target=self.build_plan, args=(self.job, now), daemon=True).start()
+            return
         if self.due(now):
             self.job = {"started": now}
             threading.Thread(target=self.build_plan, args=(self.job, now), daemon=True).start()
@@ -409,12 +430,29 @@ class Wild:
                 "universe": uni, "wild": wild, "vol": {r[0]: r[2] for r in ranked}, "qvol": {r[0]: r[1] for r in ranked},
                 "equity": eq, "targets": tgt, "marks": marks, "latest_day": day_key(latest / 1000) if latest else ""}
 
+    def compute_same(self, now):
+        """targets on the stored universe and WILD list (no new ranking), at the current equity"""
+        s = self.st
+        self.load_info()
+        uni = [x for x in s["universe"] if self.tradable(x)]
+        wild = [x for x in s["wild"] if x in uni]
+        marks = self.load_marks()
+        eq = self.equity(marks)
+        vol = dict(s.get("wild_vol") or {})
+        return {"now": now, "candidates": len(uni), "fetched": len(uni), "ranked": [], "valid": len(uni),
+                "universe": uni, "wild": wild, "vol": vol, "qvol": {}, "equity": eq,
+                "targets": targets(eq, uni, wild, self.c["gross"]), "marks": marks,
+                "latest_day": (s.get("last_rebalance") or {}).get("latest_day", "")}
+
     def build_plan(self, job, now):
         try:
-            p = self.compute(now)
+            p = self.compute_same(now) if job.get("same_list") else self.compute(now)
             if p["valid"] >= self.c["min_valid"]:
                 cur = {s: x["qty"] for s, x in self.st["pos"].items() if x["qty"]}
-                p["orders"] = plan_orders(p["targets"], cur, p["marks"], self.c["skip_usd"], self.c["skip_frac"])
+                # a same-list resize (sizing change) waives the $5 minimum: with E ~ $1,000 every long moves by
+                # only $3.75 (15 -> 18.75) and would be skipped, leaving the book net short; the 10% rule stays
+                p["orders"] = plan_orders(p["targets"], cur, p["marks"],
+                                          0.0 if job.get("same_list") else self.c["skip_usd"], self.c["skip_frac"])
                 books = {}
                 for s, dq, why in p["orders"]:
                     if dq:
@@ -439,7 +477,10 @@ class Wild:
             self._retry_after = now + 60
             return
         p = job["plan"]
-        if p["valid"] < self.c["min_valid"]:
+        same = bool(job.get("same_list"))
+        if same:
+            s.pop("resize_same_list", None)
+        if not same and p["valid"] < self.c["min_valid"]:
             s["last_rebalance"] = {"ts": now, "skipped": True, "valid": p["valid"]}
             self.b.save_state()
             msg = (f"{BOOK}: daily data incomplete - only {p['valid']} coins with a valid 14-day volatility "
@@ -447,7 +488,8 @@ class Wild:
             self.b.tg.send(msg)
             self.b.event("WILD_SKIPPED", book=BOOK, valid=p["valid"], fetched=p["fetched"])
             return
-        self.roll_day(now, p["equity"])
+        if not same:
+            self.roll_day(now, p["equity"])                 # a same-list resize stays inside the day
         prev_wild, prev_uni = set(s.get("wild") or []), set(s.get("universe") or [])
         orders = []
         for sym, dq, why in p["orders"]:
@@ -475,11 +517,12 @@ class Wild:
                           "added": sorted(set(p["wild"]) - prev_wild), "removed": sorted(prev_wild - set(p["wild"])),
                           "uni_added": len(set(p["universe"]) - prev_uni), "uni_removed": len(prev_uni - set(p["universe"]))}
         s["wild"], s["universe"] = p["wild"], p["universe"]
-        s["wild_vol"] = {w: round(p["vol"][w], 6) for w in p["wild"]}
+        s["wild_vol"] = {w: round(p["vol"][w], 6) for w in p["wild"] if p["vol"].get(w) is not None}
+        s["rebalance"]["same_list"] = same
         s["last_rebalance"] = {"ts": now, "equity": round(p["equity"], 4), "orders": len(orders),
-                               "latest_day": p["latest_day"]}
+                               "latest_day": p["latest_day"], **({"resize": True} if same else {})}
         self.b.save_state()
-        self.b.event("WILD_REBALANCE", book=BOOK, equity=round(p["equity"], 2), universe=len(p["universe"]),
+        self.b.event("WILD_RESIZE" if same else "WILD_REBALANCE", book=BOOK, equity=round(p["equity"], 2), universe=len(p["universe"]),
                      wild=p["wild"], orders=len(orders), latest_day=p["latest_day"])
         if not orders:
             self.finish_rebalance(now)
@@ -639,7 +682,9 @@ class Wild:
         d = s.get("day") or {}
         prev = s.get("prev_day") or {}
         start = self.book()["start"]
-        lines = [f"{BOOK} rebalanced {ist(now)[11:16]} IST (daily candles to {r.get('latest_day')} UTC)",
+        lines = [(f"{BOOK} resized {ist(now)[11:16]} IST on the same list (sizing change, no new ranking)"
+                  if r.get("same_list") else
+                  f"{BOOK} rebalanced {ist(now)[11:16]} IST (daily candles to {r.get('latest_day')} UTC)"),
                  f"Equity ${eq:,.2f} ({(eq / start - 1) * 100:+.2f}% since start, ${start:,.0f})",
                  f"Day: {prev.get('pnl_pct', 0):+.2f}% (${prev.get('pnl', 0):+,.2f}) | fees ${prev.get('fees', 0) + d.get('fees', 0):.2f}, "
                  f"funding ${prev.get('funding', 0) + d.get('funding', 0):+.2f}",
