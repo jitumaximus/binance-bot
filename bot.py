@@ -113,6 +113,7 @@ import execution
 import ema20
 import fib618
 import nse4
+import wild
 import retrace4h
 import rsi1h
 
@@ -254,6 +255,9 @@ def make_cfg():
         # own $100 books, paper on Binance only; settings NSE4_*. Same book names as the old Delta strategies above:
         # with NSE4 on, ENABLE_SHORT / ENABLE_LONG / ENABLE_BREAKOUT / ENABLE_BREAKDOWN are forced off.
         "enable_nse4": b("NSE4_ENABLED", "1"),
+        # WILD SHORT NEUTRAL (wild.py, 11 Dec 2026): one $1,000 market-neutral book, rebalanced daily 00:01 UTC,
+        # paper on Binance only; settings WILD_*. Kept out of the per-trade book machinery (state.json "wild").
+        "enable_wild": b("WILD_ENABLED", "1"),
         "poc_away_pct": f("POC_AWAY_PCT", 2.0),            # top coins (POC_MAJORS)
         "poc_away_other_pct": f("POC_AWAY_OTHER_PCT", 5.0),  # every other coin (stock/ETF tokens use 2%)
         "poc_majors": lst("POC_MAJORS") or [x + ("USDT" if exchange == "binance" else "USD") for x in
@@ -1166,6 +1170,13 @@ class Bot:
                         log.warning("%s ignored: NSE4 uses the book names 2H RSI SHORT / LONG, 1H BREAKOUT / BREAKDOWN", k)
                     cfg[k] = False
                 self.nse4 = nse4.Nse4(self)
+        self.wild, self.wild_refused = None, ""     # WILD SHORT NEUTRAL (wild.py, own $1,000 book)
+        if cfg.get("enable_wild"):
+            self.wild_refused = rsi1h.refuse_reason(cfg)
+            if self.wild_refused:
+                cfg["enable_wild"] = False
+            else:
+                self.wild = wild.Wild(self)
         self.migrate_trades_header()
 
     def migrate_trades_header(self):
@@ -3123,6 +3134,8 @@ class Bot:
             lines += [""] + self.fib.status_lines()
         if self.nse4:
             lines += [""] + self.nse4.status_lines()
+        if self.wild:
+            lines += [""] + self.wild.status_lines()
         if self.bj:
             lines += ["", self.bj.status_text()]
         return "\n".join(x for x in lines if x is not None)
@@ -3287,8 +3300,11 @@ class Bot:
                 self.tg.send("Resumed.")
             elif cmd == "/killswitch":
                 self.tg.send(self.kill_switch())
+            elif cmd == "/wildresume" and self.wild:
+                self.tg.send(self.wild.resume())
             else:
-                self.tg.send("Commands: /status /summary /pause /resume /killswitch")
+                self.tg.send("Commands: /status /summary /pause /resume /killswitch"
+                             + (" /wildresume" if self.wild else ""))
         self.save_state()
 
     # ---- BOOK JUMP (bookjump.py) ----
@@ -3338,9 +3354,9 @@ class Bot:
             self.rsi1h.ensure_books()                    # $100 each, before init_books (which would fund from POC)
             self.rsi1h.ensure_trades_header()
             self.rsi1h.ensure_cand_header()
-        for st in (self.ema20, self.retrace, self.bo1h, self.fib, self.nse4):
+        for st in (self.ema20, self.retrace, self.bo1h, self.fib, self.nse4, self.wild):
             if st:
-                st.ensure_books()                        # $100 each, never funded from another book
+                st.ensure_books()                        # $100 each ($1,000 WILD), never funded from another book
         if not self.rsi1h and (self.ema20 or self.retrace or self.bo1h or self.fib or self.nse4):
             # 29 Nov 2026: 1H RSI retired; its header helpers only need the bot and the column lists
             hdr = types.SimpleNamespace(b=self, TRADE_HEAD=rsi1h.Rsi1h.TRADE_HEAD, TRADE_TAIL=rsi1h.Rsi1h.TRADE_TAIL)
@@ -3392,6 +3408,10 @@ class Bot:
             bj_line += self.nse4.startup_line()
         elif self.nse4_refused:
             bj_line += f"\nNSE4 books: NOT started - paper mode on Binance only ({self.nse4_refused})."
+        if self.wild:
+            bj_line += self.wild.startup_line()
+        elif self.wild_refused:
+            bj_line += f"\n{wild.BOOK}: NOT started - paper mode on Binance only ({self.wild_refused})."
         if os.environ.get("ENABLE_BOOKJUMP", "").strip() == "1" and not c["enable_bookjump"]:
             log.info("ENABLE_BOOKJUMP=1 in .env is ignored: BOOK JUMP is retired (BJ_ENABLED=1 would start it)")
         log.info("Books running: %s%s", ", ".join(self.enabled_books()),
@@ -3462,6 +3482,11 @@ class Bot:
                 self.nse4.tick(now)
             except Exception:  # noqa: BLE001
                 log.exception("NSE4 tick failed")
+        if self.wild:
+            try:
+                self.wild.tick(now)
+            except Exception:  # noqa: BLE001
+                log.exception("WILD tick failed")
         # shared books (29 Nov 2026): both strategies' signals of this tick run together, highest 24h volume first
         sigs = []
         for st, name in ((self.retrace, "4H RETRACE"), (self.bo1h, "1H BREAKOUT"), (self.fib, "FIB 61.8")):

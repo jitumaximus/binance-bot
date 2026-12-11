@@ -251,7 +251,7 @@ class StartupLive(unittest.TestCase):
         import bot
         env = {"EXCHANGE": "binance", "DRY_RUN": "1", "ENABLE_POC": "0", "ENABLE_SHORT": "0", "ENABLE_LONG": "0",
                "ENABLE_BREAKOUT": "0", "START_CAPITAL_INR": "11890", "USD_INR_RATE": "85", "FIB_ENABLED": "0"}
-        clear = ("RSI1H_ENABLED", "EMA20_ENABLED", "RETRACE_ENABLED", "BO1H_ENABLED", "NSE4_ENABLED")
+        clear = ("RSI1H_ENABLED", "EMA20_ENABLED", "RETRACE_ENABLED", "BO1H_ENABLED", "NSE4_ENABLED", "WILD_ENABLED")
         with mock.patch.dict(os.environ, env):
             for k in clear:
                 os.environ.pop(k, None)
@@ -264,6 +264,7 @@ class StartupLive(unittest.TestCase):
         self.assertIsNone(b.fib)                                      # FIB 61.8 retired (8 Dec 2026)
         self.assertIsNone(b.bo1h)
         self.assertIsNotNone(b.nse4)
+        self.assertIsNotNone(b.wild)                                  # WILD SHORT NEUTRAL (11 Dec 2026), on by default
         b.state["exchange"] = "binance"
         b.state["books"] = {"FIB 61.8 LONG": dict(b.new_book(87.2), retired_at="2026-12-08T15:30:00+05:30"),
                             "LONG BOOK (v1)": dict(b.new_book(92.2), retired_at="2026-12-01T19:30:00+05:30")}
@@ -278,6 +279,8 @@ class StartupLive(unittest.TestCase):
         start = next(m for m in sent if m.startswith("Bot started"))
         self.assertIn("NSE4 books [PAPER]: 1H BREAKOUT, 1H BREAKDOWN, 2H RSI SHORT, 2H RSI LONG - $100 each, 5x", start)
         self.assertNotIn("FIB 61.8", start)
+        self.assertIn("WILD SHORT NEUTRAL: $1000.00 cash, 0 positions; rebalance daily 00:01 UTC", start)
+        self.assertEqual(b.state["books"]["WILD SHORT NEUTRAL"]["balance"], 1000.0)   # its own book, not in BOOKS
         self.assertNotIn("One position at a time", start)               # the old POC-era lines are left out
         self.assertEqual(sent[-1], "08 Dec 2026 16:00 IST: new books ...")   # the one-line announcement, once
         self.assertNotIn("announce", b.state)
