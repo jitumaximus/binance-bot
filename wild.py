@@ -5,7 +5,9 @@ the other books; no stops, no targets, one rebalance a day.
 
 Rules (backtested in trading-lab, 24 May - 19 Nov 2026):
 - Rebalance at 00:01 UTC every day on CLOSED daily (UTC) candles; also once right after the first start.
-- Universe: USDT-M perpetuals in TRADING status, no delisting date, minus stablecoins / USD-pegged tokens and BTCDOM;
+- Universe: USDT-M perpetuals in TRADING status, no delisting date, minus stablecoins / USD-pegged tokens, BTCDOM and
+  (12 Dec 2026) gold / commodity / stock / index contracts and coins with abnormal funding (|rate x 8 / interval h|
+  above 0.10%, either sign; checked at each rebalance only, a held coin that turns abnormal is closed then);
   ranked by the average daily quote volume of the 7 closed days BEFORE the latest closed day; top 150; a coin needs
   at least 15 closed daily candles.
 - Signal: standard deviation (sample, ddof 1) of the last 14 daily close-to-close returns, latest closed day
@@ -44,9 +46,14 @@ BOOKS = (BOOK,)
 STABLES = {"USDT", "USDC", "FDUSD", "TUSD", "USDP", "DAI", "USDE", "USDS", "PYUSD", "USD1", "BUSD", "USDD", "SUSD",
            "GUSD", "LUSD", "FRAX", "RLUSD", "USDX", "USDB", "EURC", "EUR", "AEUR"}
 EXCLUDE = {"BTCDOMUSDT"}
+# 12 Dec 2026: gold / commodity tokens. Binance lists stock and commodity perps as TRADIFI_PERPETUAL (underlying
+# EQUITY / COMMODITY, sub-type TradFi), which load_info() already leaves out; gold tokens are plain PERPETUAL "COIN"
+# contracts (sub-type RWA), so they are named here. Index perps (BTCDOM, ALL) are left out by underlying type INDEX.
+COMMODITY_TOKENS = {"PAXG", "XAUT", "XAUM", "KAU", "KAG", "DGX", "PMGT", "XAU", "XAG", "XPT", "XPD"}
+NON_CRYPTO_TYPES = {"COMMODITY", "EQUITY", "INDEX", "STOCK", "ETF", "FOREX"}
 DEFAULT_DELIVERY_MS = 4_000_000_000_000           # perpetuals carry 4133404800000 (2100); a real date = delisting
 DECISION_COLS = ["time_utc", "time_ist", "equity", "universe", "wild_rank", "symbol", "vol_14d", "avg_qvol_7d",
-                 "target_usd", "before_usd", "action", "order_qty", "after_usd", "avg_fill", "fees"]
+                 "target_usd", "before_usd", "action", "order_qty", "after_usd", "avg_fill", "fees", "funding_8h_pct"]
 ORDER_COLS = ["time_ist", "symbol", "side", "qty", "intended_price", "avg_fill", "maker_share", "slippage_pct",
               "fees", "chunks", "reason", "notional"]
 POS_COLS = ["time_ist", "symbol", "qty", "avg_entry", "mark", "notional", "upnl", "wild"]
@@ -73,13 +80,38 @@ def load_cfg(env=None):
         reprice_sec=f("WILD_REPRICE_SEC", 30), work_sec=f("WILD_WORK_SEC", 600),
         chunk_frac=f("WILD_CHUNK_FRAC", 0.10), depth_band=f("WILD_DEPTH_BAND", 0.002),
         dd_alert=f("WILD_DD_ALERT", 0.30), dd_kill=f("WILD_DD_KILL", 0.50),
-        rebalance_minute=int(f("WILD_REBALANCE_MIN_UTC", 1)), fetch_workers=int(f("WILD_FETCH_WORKERS", 4)))
+        rebalance_minute=int(f("WILD_REBALANCE_MIN_UTC", 1)), fetch_workers=int(f("WILD_FETCH_WORKERS", 4)),
+        max_funding_8h=f("WILD_MAX_FUNDING_8H_PCT", 0.10) / 100.0)
 
 
 # ---------------- pure rules (unit-tested) ----------------
 def is_stable(sym, base=None):
     b = (base or (sym[:-4] if sym.endswith("USDT") else sym)).upper()
     return b in STABLES or b.startswith("USD") or b.endswith("USD")
+
+
+def is_commodity(sym, base="", utype="COIN", subtypes=()):
+    """gold / commodity / stock / index contracts: by underlying type, the TradFi sub-type, or a gold-token name"""
+    b = (base or (sym[:-4] if sym.endswith("USDT") else sym)).upper()
+    return (str(utype or "COIN").upper() in NON_CRYPTO_TYPES or "TradFi" in (subtypes or ())
+            or b in COMMODITY_TOKENS)
+
+
+def funding_8h(rate, interval_h=8):
+    """a funding rate as its 8-hour equivalent: an hourly coin's rate x 8, a 4-hour coin's x 2"""
+    return float(rate) * 8.0 / float(interval_h or 8)
+
+
+def abnormal_funding(rates, intervals, limit=0.001):
+    """{symbol: 8h-equivalent rate} of the coins whose |8h-equivalent| is above limit (0.10%), either sign"""
+    out = {}
+    for s, r in rates.items():
+        if r is None:
+            continue
+        x = funding_8h(r, intervals.get(s, 8))
+        if abs(x) > limit:
+            out[s] = x
+    return out
 
 
 def looks_pegged(closes):
@@ -317,6 +349,8 @@ class Wild:
             meta[s["symbol"]] = {"step": float(f.get("LOT_SIZE", {}).get("stepSize") or 0),
                                  "tick": float(f.get("PRICE_FILTER", {}).get("tickSize") or 0),
                                  "status": s.get("status"), "base": s.get("baseAsset", ""),
+                                 "utype": s.get("underlyingType") or "COIN",
+                                 "subtypes": list(s.get("underlyingSubType") or []),
                                  "delivery": int(s.get("deliveryDate") or DEFAULT_DELIVERY_MS * 2)}
         self.meta = meta
         self._t["info"] = time.time()
@@ -329,8 +363,20 @@ class Wild:
     def load_marks(self):
         d = self.req("/fapi/v1/premiumIndex")
         self.marks = {x["symbol"]: float(x.get("markPrice") or 0) for x in d or [] if isinstance(x, dict)}
+        self.funding_now = {x["symbol"]: float(x["lastFundingRate"]) for x in d or []
+                            if isinstance(x, dict) and x.get("lastFundingRate") not in (None, "")}
         self._t["marks"] = time.time()
         return self.marks
+
+    def funding_intervals(self):
+        """{symbol: funding interval in hours}; /fapi/v1/fundingInfo lists the coins whose interval is not 8 h"""
+        d = self.req("/fapi/v1/fundingInfo")
+        return {x["symbol"]: int(x.get("fundingIntervalHours") or 8) for x in d or [] if isinstance(x, dict)}
+
+    def abnormal(self):
+        """this rebalance's abnormal-funding coins: {symbol: 8h-equivalent rate}"""
+        self.load_marks()
+        return abnormal_funding(self.funding_now, self.funding_intervals(), self.c["max_funding_8h"])
 
     def book_tickers(self):
         d = self.req("/fapi/v1/ticker/bookTicker")
@@ -416,7 +462,10 @@ class Wild:
     def compute(self, now, days=None):
         """the day's universe, WILD list and targets (no state changes). Returns a dict."""
         meta = self.load_info()
-        cands = [s for s, m in meta.items() if self.tradable(s) and s not in EXCLUDE and not is_stable(s, m["base"])]
+        cands = [s for s, m in meta.items() if self.tradable(s) and s not in EXCLUDE and not is_stable(s, m["base"])
+                 and not is_commodity(s, m["base"], m.get("utype"), m.get("subtypes"))]
+        fund_x = {k: v for k, v in self.abnormal().items() if k in cands}   # abnormal funding: out before ranking
+        cands = [s for s in cands if s not in fund_x]
         days = days if days is not None else self.fetch_days(cands, now)
         ranked = rank_universe(days, self.c["top_n"], self.c["min_days"], self.c["rank_days"], self.c["vol_days"])
         valid = [r for r in ranked if r[2] is not None]
@@ -427,6 +476,7 @@ class Wild:
         tgt = targets(eq, uni, wild, self.c["gross"])
         latest = max((int(k[-1][0]) for k in days.values() if k), default=0)
         return {"now": now, "candidates": len(cands), "fetched": len(days), "ranked": ranked, "valid": len(valid),
+                "funding_x": fund_x,
                 "universe": uni, "wild": wild, "vol": {r[0]: r[2] for r in ranked}, "qvol": {r[0]: r[1] for r in ranked},
                 "equity": eq, "targets": tgt, "marks": marks, "latest_day": day_key(latest / 1000) if latest else ""}
 
@@ -434,12 +484,16 @@ class Wild:
         """targets on the stored universe and WILD list (no new ranking), at the current equity"""
         s = self.st
         self.load_info()
-        uni = [x for x in s["universe"] if self.tradable(x)]
+        fund_x = self.abnormal()
+        uni = [x for x in s["universe"] if self.tradable(x) and x not in fund_x
+               and not is_commodity(x, self.meta[x]["base"], self.meta[x].get("utype"), self.meta[x].get("subtypes"))]
         wild = [x for x in s["wild"] if x in uni]
+        fund_x = {k: v for k, v in fund_x.items() if k in s["universe"]}
         marks = self.load_marks()
         eq = self.equity(marks)
         vol = dict(s.get("wild_vol") or {})
         return {"now": now, "candidates": len(uni), "fetched": len(uni), "ranked": [], "valid": len(uni),
+                "funding_x": fund_x,
                 "universe": uni, "wild": wild, "vol": vol, "qvol": {}, "equity": eq,
                 "targets": targets(eq, uni, wild, self.c["gross"]), "marks": marks,
                 "latest_day": (s.get("last_rebalance") or {}).get("latest_day", "")}
@@ -491,6 +545,7 @@ class Wild:
         if not same:
             self.roll_day(now, p["equity"])                 # a same-list resize stays inside the day
         prev_wild, prev_uni = set(s.get("wild") or []), set(s.get("universe") or [])
+        fx = p.get("funding_x") or {}
         orders = []
         for sym, dq, why in p["orders"]:
             if not dq:
@@ -512,8 +567,13 @@ class Wild:
                                     "vol": p["vol"].get(sym), "qvol": p["qvol"].get(sym),
                                     "target": round(p["targets"].get(sym, 0.0), 4),
                                     "before": round(s["pos"].get(sym, {}).get("qty", 0.0) * p["marks"].get(sym, 0), 4),
-                                    "action": why, "order_qty": dq}
-                                   for sym, dq, why in p["orders"]],
+                                    "action": "skip_funding" if sym in fx else why, "order_qty": dq,
+                                    "funding_8h": fx.get(sym)}
+                                   for sym, dq, why in p["orders"]]
+                                  + [{"symbol": sym, "wild_rank": "", "vol": None, "qvol": None, "target": 0.0,
+                                      "before": 0.0, "action": "skip_funding", "order_qty": 0.0, "funding_8h": x}
+                                     for sym, x in sorted(fx.items()) if sym not in {o[0] for o in p["orders"]}],
+                          "funding_x": {k: round(v, 8) for k, v in fx.items()},
                           "added": sorted(set(p["wild"]) - prev_wild), "removed": sorted(prev_wild - set(p["wild"])),
                           "uni_added": len(set(p["universe"]) - prev_uni), "uni_removed": len(prev_uni - set(p["universe"]))}
         s["wild"], s["universe"] = p["wild"], p["universe"]
@@ -672,7 +732,8 @@ class Wild:
                          "avg_qvol_7d": "" if x["qvol"] is None else f"{x['qvol']:.0f}",
                          "target_usd": f"{x['target']:.4f}", "before_usd": f"{x['before']:.4f}", "action": x["action"],
                          "order_qty": f"{x['order_qty']:.8g}", "after_usd": f"{after:.4f}",
-                         "avg_fill": f"{f['avg']:.8g}" if f else "", "fees": f"{f['fees']:.6f}" if f else ""})
+                         "avg_fill": f"{f['avg']:.8g}" if f else "", "fees": f"{f['fees']:.6f}" if f else "",
+                         "funding_8h_pct": "" if x.get("funding_8h") is None else f"{x['funding_8h'] * 100:.4f}"})
         rows.sort(key=lambda z: (z["wild_rank"] == "", z["wild_rank"] if z["wild_rank"] != "" else 0, z["symbol"]))
         self.append("decisions.csv", DECISION_COLS, rows)
         self.snapshot(now)
@@ -691,7 +752,10 @@ class Wild:
                  f"Gross ${gross:,.0f} ({gross / eq if eq else 0:.2f}x), net ${net:+,.0f} | {nl} long, {ns} short",
                  f"WILD in: {', '.join(x.replace('USDT', '') for x in r['added']) or 'none'}",
                  f"WILD out: {', '.join(x.replace('USDT', '') for x in r['removed']) or 'none'}",
-                 f"Universe: +{r['uni_added']} / -{r['uni_removed']} coins"]
+                 f"Universe: +{r['uni_added']} / -{r['uni_removed']} coins",
+                 f"Abnormal funding (|8h| > {self.c['max_funding_8h'] * 100:.2f}%): {len(r.get('funding_x') or {})} coins "
+                 f"left out" + (f" ({', '.join(x.replace('USDT', '') for x in sorted(r['funding_x'], key=lambda k: -abs(r['funding_x'][k]))[:8])}"
+                                f"{' ...' if len(r['funding_x']) > 8 else ''})" if r.get("funding_x") else "")]
         self.b.tg.send("\n".join(lines))
         self.b.event("WILD_DONE", book=BOOK, equity=round(eq, 2), gross=round(gross, 2), net=round(net, 2),
                      longs=nl, shorts=ns, added=r["added"], removed=r["removed"])
@@ -831,6 +895,18 @@ class Wild:
             return
         path = os.path.join(self.dir, name)
         new = not os.path.exists(path)
+        if not new:                                  # a column added since the file was started: rewrite the header
+            with open(path, newline="") as fh:
+                head = next(csv.reader(fh), [])
+            if head != cols:
+                with open(path, newline="") as fh:
+                    old = list(csv.DictReader(fh))
+                tmp = path + ".tmp"
+                with open(tmp, "w", newline="") as fh:
+                    w = csv.DictWriter(fh, fieldnames=cols, extrasaction="ignore")
+                    w.writeheader()
+                    w.writerows(old)
+                os.replace(tmp, path)
         with open(path, "a", newline="") as fh:
             w = csv.DictWriter(fh, fieldnames=cols)
             if new:

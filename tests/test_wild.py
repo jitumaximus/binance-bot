@@ -32,6 +32,7 @@ def series(closes, qvols, open_day=True):
 class FakeData:
     def __init__(self):
         self.info, self.klines, self.marks, self.bt, self.books, self.funding = [], {}, {}, {}, {}, []
+        self.rates, self.intervals = {}, {}          # current funding rate / interval (h) when not 8
         self.calls = []
 
     def request(self, method, path, params=None):
@@ -41,7 +42,10 @@ class FakeData:
         if path == "/fapi/v1/klines":
             return self.klines.get(params["symbol"], [])
         if path == "/fapi/v1/premiumIndex":
-            return [{"symbol": s, "markPrice": str(p)} for s, p in self.marks.items()]
+            return [{"symbol": s, "markPrice": str(p), "lastFundingRate": str(self.rates.get(s, 0.0001))}
+                    for s, p in self.marks.items()]
+        if path == "/fapi/v1/fundingInfo":
+            return [{"symbol": s, "fundingIntervalHours": h} for s, h in self.intervals.items()]
         if path == "/fapi/v1/ticker/bookTicker":
             return [{"symbol": s, "bidPrice": str(b), "askPrice": str(a)} for s, (b, a) in self.bt.items()]
         if path == "/fapi/v1/fundingRate":
@@ -52,9 +56,10 @@ class FakeData:
         return self.books.get(sym, ([], []))
 
 
-def sym_info(sym, status="TRADING", delivery=4133404800000, base=None):
+def sym_info(sym, status="TRADING", delivery=4133404800000, base=None, utype="COIN", sub=("Crypto",)):
     return {"symbol": sym, "contractType": "PERPETUAL", "quoteAsset": "USDT", "status": status,
-            "baseAsset": base or sym[:-4], "deliveryDate": delivery,
+            "baseAsset": base or sym[:-4], "deliveryDate": delivery, "underlyingType": utype,
+            "underlyingSubType": list(sub),
             "filters": [{"filterType": "LOT_SIZE", "stepSize": "0.001"}, {"filterType": "PRICE_FILTER", "tickSize": "0.01"}]}
 
 
@@ -163,6 +168,29 @@ class Universe(unittest.TestCase):
     def test_closed_days_drop_todays_open_candle(self):
         k = series([1.0] * 16, [1.0] * 16)
         self.assertEqual(len(W.closed_days(k, NOW_MS)), 16)
+
+
+class FundingFilter(unittest.TestCase):
+    def test_hourly_and_4h_rates_converted_to_8h(self):
+        self.assertAlmostEqual(W.funding_8h(-0.0028, 1), -0.0224)        # IOTX-like: -0.28% an hour = -2.24% / 8h
+        self.assertAlmostEqual(W.funding_8h(0.0004, 4), 0.0008)
+        self.assertAlmostEqual(W.funding_8h(0.0001, 8), 0.0001)
+        self.assertAlmostEqual(W.funding_8h(0.0001, None), 0.0001)        # no interval listed: 8 h
+
+    def test_abnormal_both_signs_above_0_10pct_of_8h(self):
+        rates = {"POS": 0.0012, "NEG": -0.0012, "OK": 0.0009, "OKNEG": -0.001, "HOURLY": -0.0002, "HOURLYOK": 0.0001}
+        x = W.abnormal_funding(rates, {"HOURLY": 1, "HOURLYOK": 1}, 0.001)
+        self.assertEqual(sorted(x), ["HOURLY", "NEG", "POS"])            # exactly 0.10% is not above the limit
+        self.assertAlmostEqual(x["HOURLY"], -0.0016)
+
+    def test_gold_commodity_stock_index_excluded(self):
+        self.assertTrue(W.is_commodity("PAXGUSDT", "PAXG", "COIN", ["RWA", "Crypto"]))
+        self.assertTrue(W.is_commodity("XAUTUSDT", "XAUT", "COIN", ["RWA", "Crypto"]))
+        self.assertTrue(W.is_commodity("COPPERUSDT", "COPPER", "COMMODITY", ["TradFi"]))
+        self.assertTrue(W.is_commodity("TSLAUSDT", "TSLA", "EQUITY", ["TradFi"]))
+        self.assertTrue(W.is_commodity("ALLUSDT", "ALL", "INDEX", ["Index", "Crypto"]))
+        self.assertFalse(W.is_commodity("MANTRAUSDT", "MANTRA", "COIN", ["RWA", "Crypto"]))   # an RWA crypto project
+        self.assertFalse(W.is_commodity("BTCUSDT", "BTC", "COIN", ["PoW", "Crypto"]))
 
 
 class Execution(unittest.TestCase):
@@ -310,7 +338,8 @@ class Rebalance(unittest.TestCase):
             closes = [10.0 * (1 + vol * (1 if d % 2 else -1)) for d in range(20)]
             fd.klines[s] = series(closes, [1e6 + i] * 20)            # C159 also the biggest volume
             fd.marks[s] = closes[-1]
-        for s, base in (("USDCUSDT", "USDC"), ("BTCDOMUSDT", "BTCDOM"), ("DELUSDT", "DEL")):
+        for s, base in (("USDCUSDT", "USDC"), ("BTCDOMUSDT", "BTCDOM"), ("DELUSDT", "DEL"), ("PAXGUSDT", "PAXG"),
+                        ("XAUTUSDT", "XAUT")):
             info.append(sym_info(s, delivery=1_797_500_000_000 if s == "DELUSDT" else 4133404800000, base=base))
             fd.klines[s] = series([1.0 + 0.3 * (d % 2) for d in range(20)], [1e12] * 20)
             fd.marks[s] = 1.0
@@ -387,6 +416,57 @@ class Rebalance(unittest.TestCase):
         self.assertAlmostEqual(gross, 4500, delta=6)
         self.assertIn("resized", self.b.sent[-1])
         self.assertFalse(w.due(NOW + 3600))
+
+    def test_abnormal_funding_out_before_ranking_held_coin_closed_and_logged(self):
+        w, fd = self.w, self.b.data
+        fd.rates["C159USDT"], fd.intervals["C159USDT"] = -0.0028, 1     # the wildest coin, hourly, -2.24% / 8h
+        fd.rates["C150USDT"] = 0.0015                                   # a WILD coin, 8 h, +0.15%
+        fd.rates["C020USDT"] = -0.0011                                  # a basket long, -0.11%
+        p = w.compute(NOW)
+        self.assertEqual(set(p["funding_x"]), {"C159USDT", "C150USDT", "C020USDT"})
+        for x in ("C159USDT", "C150USDT", "C020USDT", "PAXGUSDT", "XAUTUSDT"):
+            self.assertNotIn(x, p["universe"])
+            self.assertNotIn(x, p["targets"])
+        self.assertEqual(len(p["universe"]), 150)                       # 160 - 3 abnormal: still a full 150
+        self.assertEqual(len(p["wild"]), 30)
+        self.assertEqual(p["wild"][0], "C158USDT")                      # the 30 wildest of the rest
+        self.assertNotIn("C150USDT", p["wild"])
+        self.assertIn("C128USDT", p["wild"])
+        # held positions in two coins that turned abnormal: closed at this rebalance, logged as skip_funding
+        fd.bt = {s: (m * 0.999, m * 1.001) for s, m in fd.marks.items()}
+        fd.books = {s: ([(m * 0.999, 1e6)], [(m * 1.001, 1e6)]) for s, m in fd.marks.items()}
+        w.st["pos"]["C159USDT"] = {"qty": -75.0 / fd.marks["C159USDT"], "avg": fd.marks["C159USDT"], "since": 0}
+        w.st["pos"]["C020USDT"] = {"qty": 18.75 / fd.marks["C020USDT"], "avg": fd.marks["C020USDT"], "since": 0}
+        job = {"started": NOW}
+        w.build_plan(job, NOW)
+        w.start_rebalance(job, NOW)
+        closes = {o["symbol"]: o["qty"] for o in w.st["orders"] if o["reason"] == "close"}
+        self.assertAlmostEqual(closes["C159USDT"], 75.0 / fd.marks["C159USDT"], places=3)
+        self.assertAlmostEqual(closes["C020USDT"], -18.75 / fd.marks["C020USDT"], places=3)
+        w.work_orders(NOW + 700)
+        self.assertNotIn("C159USDT", w.st["pos"])
+        self.assertNotIn("C020USDT", w.st["pos"])
+        with open(os.path.join(w.dir, "decisions.csv")) as fh:
+            rows = {r["symbol"]: r for r in csv.DictReader(fh)}
+        self.assertEqual(rows["C159USDT"]["action"], "skip_funding")
+        self.assertEqual(rows["C159USDT"]["funding_8h_pct"], "-2.2400")
+        self.assertEqual(rows["C150USDT"]["action"], "skip_funding")    # not held: logged with no order
+        self.assertEqual(rows["C150USDT"]["funding_8h_pct"], "0.1500")
+        self.assertIn("Abnormal funding (|8h| > 0.10%): 3 coins left out (C159, C150, C020)", self.b.sent[-1])
+
+    def test_decisions_header_gains_the_funding_column(self):
+        w = self.w
+        old = W.DECISION_COLS[:-1]
+        path = os.path.join(w.dir, "decisions.csv")
+        with open(path, "w", newline="") as fh:
+            cw = csv.DictWriter(fh, fieldnames=old)
+            cw.writeheader()
+            cw.writerow({c: "x" for c in old})
+        w.append("decisions.csv", W.DECISION_COLS, [{c: "y" for c in W.DECISION_COLS}])
+        with open(path) as fh:
+            rows = list(csv.DictReader(fh))
+        self.assertEqual(list(rows[0]), W.DECISION_COLS)
+        self.assertEqual((rows[0]["symbol"], rows[0]["funding_8h_pct"], rows[1]["funding_8h_pct"]), ("x", "", "y"))
 
     def test_incomplete_data_skips_the_day_with_an_alert(self):
         fd = self.b.data
