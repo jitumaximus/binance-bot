@@ -83,6 +83,9 @@ class Live(unittest.TestCase):
     ev = TR.Runner.ev
 
     def setUp(self):
+        saved = N.RETIRED
+        N.RETIRED = ()                                   # these tests trade the books (retired 15 Dec 2026)
+        self.addCleanup(lambda: setattr(N, "RETIRED", saved))
         TR.Runner.setUp(self)
         self.n = self.b.nse4
         self.n.ensure_books()
@@ -421,3 +424,43 @@ class LiveAlerts(unittest.TestCase):
         self.assertIn("ALERT 2H RSI SHORT", sent[0])
         st = __import__("json").load(open(os.path.join(self.b.cfg["data_dir"], "alerts_status.json")))
         self.assertEqual(st[a["id"]]["status"], "fresh")
+
+
+class Retired(unittest.TestCase):
+    """15 Dec 2026: the four books are retired: no paper trades, open ones closed at the next start, alerts go on."""
+    NSE4_ENABLED = "1"
+    ev = TR.Runner.ev
+    rsi_entry = Live.rsi_entry
+
+    def setUp(self):
+        TR.Runner.setUp(self)
+        self.n = self.b.nse4
+        self.n.ensure_books()
+        for i, (s, v) in enumerate((("AUSDT", 9_000_000), ("BUSDT", 5_000_000))):
+            self.fd.add(s, 41 + i, v, [])
+        self.n.st["universe"] = {"day": "x", "symbols": ["AUSDT", "BUSDT"]}
+        self.fd.depth_qty = 1e9
+        self.fd.request = lambda m, path, params=None: (
+            {"price": str(self.fd.px[params["symbol"]])} if params and params.get("symbol")
+            else [{"symbol": s, "price": str(p)} for s, p in self.fd.px.items()])
+
+    def test_default_all_four_retired_signal_alerted_not_traded(self):
+        self.assertEqual(N.RETIRED, N.BOOKS)
+        self.assertEqual(self.n.busy("2H RSI SHORT", "AUSDT")[1], "book retired")
+        end, sig = self.rsi_entry("short")
+        self.assertEqual(self.b.book_trades("2H RSI SHORT"), [])
+        al = list(csv.DictReader(open(os.path.join(self.b.cfg["data_dir"], "alerts.csv"))))
+        self.assertEqual((al[-1]["strategy"], al[-1]["symbol"]), ("2H RSI SHORT", "AUSDT"))
+
+    def test_open_trade_closed_once_at_start(self):
+        N.RETIRED, saved = (), N.RETIRED
+        try:
+            self.rsi_entry("short")                       # a trade while the book was still running
+        finally:
+            N.RETIRED = saved
+        self.assertEqual(len(self.b.book_trades("2H RSI SHORT")), 1)
+        self.n.close_retired()
+        self.assertEqual(self.b.book_trades("2H RSI SHORT"), [])
+        with open(self.b.trades_file) as fh:
+            rows = list(csv.DictReader(fh))
+        self.assertIn("MANUAL CLOSE (retire)", rows[-1].get("exit_reason") or rows[-1].get("reason") or str(rows[-1]))

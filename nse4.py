@@ -74,6 +74,11 @@ ALERT_WATCH_H = 24
 # taker fee x 1.18 per side and the NSE4 books' average slippage (trades.csv, 15 Dec: entry 0.017%, stop exits 0.033%
 # beyond the level, other exits 0.017%); size = the alert's notional
 OUTCOME_SLIPS = (0.00017, 0.00033, 0.00017)
+# 15 Dec 2026: the four books are RETIRED as paper books (no new paper trades; history kept, shown as retired on the
+# website); their scans keep running for the alerts. Open trades in them are closed at market once at the next start
+# ("MANUAL CLOSE (retire)"). NSE4_RETIRED (comma list of book names, "none" = none) overrides; default all four.
+_ret = os.getenv("NSE4_RETIRED", "").strip()
+RETIRED = () if _ret.lower() == "none" else tuple(x.strip() for x in _ret.split(",") if x.strip()) if _ret else BOOKS
 OUTCOME_EVERY_S = 60
 
 
@@ -260,11 +265,12 @@ class Nse4:
         self.alerts = A.Alerts(bot.tg.send, bot.cfg["data_dir"], "crypto", ALERTS_SETTINGS, 8)
         self.alert_seen, self.alert_track_t = set(), 0.0
         fee = bot.cfg.get("fee_pct_per_side", 0.05) / 100.0 * 1.18
-        self.outcomes = A.Outcomes(bot.cfg["data_dir"], lambda side, e, x, q: fee * (e + x) * q,
+        self.outcomes = A.Outcomes(bot.cfg["data_dir"], lambda side, e, x, q, sym=None: fee * (e + x) * q,
                                    lambda a: float(a.get("size") or 0) / a["entry"] if a.get("entry") else 0.0,
                                    lambda a: a["time_ts"] + ALERT_WATCH_H * 3600, OUTCOME_SLIPS)
         self.opool = ThreadPoolExecutor(max_workers=1, thread_name_prefix="nse4-out")
         self.ojob, self.outcome_t = None, 0.0
+        self.retire_closed = False
 
     # ---- books ----
     def ensure_books(self):
@@ -502,7 +508,21 @@ class Nse4:
         self.alert(book_of("rsi", side), side, sig["symbol"], sig["stop_ref"], self.c["rsi_min_stop_pct"], True, now,
                    rank, sig["div_time"], px, f"2H RSI {sig['rsi2h']:.1f} | {sig['detail']}")
 
+    def close_retired(self):
+        """Once per start: open paper trades in retired books are closed at market."""
+        self.retire_closed = True
+        for name in RETIRED:
+            for t in list(self.b.book_trades(name)):
+                try:
+                    msg = self.b.close_now(t, "MANUAL CLOSE (retire)")
+                    log.info("NSE4 retired book %s: %s", name, msg)
+                except Exception:  # noqa: BLE001
+                    log.exception("NSE4 retire close %s %s failed", name, t.get("symbol"))
+        self.b.save_state()
+
     def tick(self, now):
+        if not self.retire_closed:
+            self.close_retired()
         self.alert_tick(now)
         self.roll_day(now)
         u = self.st.get("universe") or {}
@@ -752,6 +772,8 @@ class Nse4:
     def busy(self, book, sym):
         """(reason, short) when this book can't take a new trade now, else None."""
         b, c = self.b, self.c
+        if book in RETIRED:
+            return f"{book} is retired (alerts only)", "book retired"
         if b.state.get("paused"):
             return R.LATE_PAUSED, "paused"
         bk = b.book(book)
