@@ -70,6 +70,11 @@ ALERTS_SETTINGS = os.path.expanduser("~/.bot_alerts.json")
 ALERT_VALID_MIN = 15
 ALERT_VALID_MOVE_PCT = 0.005
 ALERT_WATCH_H = 24
+# would-be trade of every alert (alerts.Outcomes -> alert_outcomes.csv): the paper-book exits on 1m klines, max 24 h,
+# taker fee x 1.18 per side and the NSE4 books' average slippage (trades.csv, 15 Dec: entry 0.017%, stop exits 0.033%
+# beyond the level, other exits 0.017%); size = the alert's notional
+OUTCOME_SLIPS = (0.00017, 0.00033, 0.00017)
+OUTCOME_EVERY_S = 60
 
 
 def load_cfg(env=None):
@@ -254,6 +259,12 @@ class Nse4:
         self.lock = threading.Lock()
         self.alerts = A.Alerts(bot.tg.send, bot.cfg["data_dir"], "crypto", ALERTS_SETTINGS, 8)
         self.alert_seen, self.alert_track_t = set(), 0.0
+        fee = bot.cfg.get("fee_pct_per_side", 0.05) / 100.0 * 1.18
+        self.outcomes = A.Outcomes(bot.cfg["data_dir"], lambda side, e, x, q: fee * (e + x) * q,
+                                   lambda a: float(a.get("size") or 0) / a["entry"] if a.get("entry") else 0.0,
+                                   lambda a: a["time_ts"] + ALERT_WATCH_H * 3600, OUTCOME_SLIPS)
+        self.opool = ThreadPoolExecutor(max_workers=1, thread_name_prefix="nse4-out")
+        self.ojob, self.outcome_t = None, 0.0
 
     # ---- books ----
     def ensure_books(self):
@@ -386,14 +397,57 @@ class Nse4:
     def alert_tick(self, now):
         """Telegram flush (alerts of one minute go out together) + live status every 15 s from the shared prices."""
         self.alerts.flush()
+        self.outcome_tick(now)
         if now - self.alert_track_t < 15:
             return
         self.alert_track_t = now
-        if self.alerts.watched(now):
+        live = any(r.get("status") == "live" for r in self.outcomes.rows.values())
+        if self.alerts.watched(now) or live:
             try:
-                self.alerts.track(self.b.all_prices(max_age=10), now=now)
+                px = self.b.all_prices(max_age=10)
+                self.alerts.track(px, now=now)
+                if live:
+                    self.outcomes.mark(px, now)
+                    self.outcomes.save()
             except Exception as ex:  # noqa: BLE001
                 log.warning("NSE4 alert status prices: %s", ex)
+
+    def outcome_tick(self, now):
+        """Every OUTCOME_EVERY_S: the would-be trades not finished yet, on 1m klines fetched in a worker thread."""
+        if self.ojob is not None:
+            if not self.ojob.done():
+                return
+            job, self.ojob = self.ojob, None
+            try:
+                due, candles = job.result()
+                n = sum(self.outcomes.update(a, candles.get(a["symbol"]) or [], now) is not None for a in due)
+                self.outcomes.save()
+                log.info("NSE4 alert outcomes: %d of %d alerts updated (%d symbols)", n, len(due), len(candles))
+            except Exception:  # noqa: BLE001
+                log.exception("NSE4 alert outcomes failed")
+            return
+        if now - self.outcome_t < OUTCOME_EVERY_S:
+            return
+        self.outcome_t = now
+        due = self.outcomes.due(list(self.alerts.live.values()))
+        if due:
+            self.ojob = self.opool.submit(self.fetch_outcome_candles, due, now)
+
+    def fetch_outcome_candles(self, due, now):
+        first = {}
+        for a in due:
+            first[a["symbol"]] = min(first.get(a["symbol"], now), a["time_ts"])
+        out = {}
+        for sym, t0 in first.items():
+            n = min(1499, int((now - t0) // 60) + 3)
+            try:
+                cs = self.b.data.candles(sym, "1m", n, now)
+            except Exception as ex:  # noqa: BLE001
+                log.warning("NSE4 alert outcome klines %s: %s", sym, ex)
+                continue
+            out[sym] = [{"t": int(x["time"]), "o": float(x["open"]), "h": float(x["high"]), "l": float(x["low"]),
+                         "c": float(x["close"])} for x in cs]
+        return due, out
 
     def alert(self, book, side, sym, stop_ref, min_stop, trail, now, rank, key, px, detail):
         """One manual-trading alert (alerts.py). trail None = 1H books: trend-day check (no target on a trend day,
