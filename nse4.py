@@ -262,7 +262,10 @@ class Nse4:
         self.hpool = ThreadPoolExecutor(max_workers=1, thread_name_prefix="nse4-1h")
         self.mpool = ThreadPoolExecutor(max_workers=2, thread_name_prefix="nse4-div")
         self.lock = threading.Lock()
-        self.alerts = A.Alerts(bot.tg.send, bot.cfg["data_dir"], "crypto", ALERTS_SETTINGS, 8)
+        # 16 Dec 2026: confidence score per alert (confidence.py) from the live outcomes resolved before it
+        self.alerts = A.Alerts(bot.tg.send, bot.cfg["data_dir"], "crypto", ALERTS_SETTINGS, 8, conf="crypto",
+                               direction=self.btc_direction, outcomes=lambda: self.outcomes.rows.values())
+        self.btc_dir = (0.0, "")
         self.alert_seen, self.alert_track_t = set(), 0.0
         fee = bot.cfg.get("fee_pct_per_side", 0.05) / 100.0 * 1.18
         self.outcomes = A.Outcomes(bot.cfg["data_dir"], lambda side, e, x, q, sym=None: fee * (e + x) * q,
@@ -397,6 +400,20 @@ class Nse4:
                            f"No new entries in this book until the next US open.")
 
     # ---- schedule (main loop, every ~2 s) ----
+    def btc_direction(self):
+        """Alert confidence band: BTCUSDT now vs 24 h ago ("up" / "down"), from 5m klines; cached 60 s."""
+        now = time.time()
+        if now - self.btc_dir[0] < 60:
+            return self.btc_dir[1]
+        cs = self.b.data.candles("BTCUSDT", "5m", 289, now)
+        d = ""
+        ago = [c for c in cs or [] if c["time"] >= now - 86400 - 300]   # the 5m candle around 24 h ago
+        if len(ago) >= 280:
+            then, last = float(ago[0]["open"]), float(ago[-1]["close"])
+            d = "up" if last >= then else "down"
+        self.btc_dir = (now, d)
+        return d
+
     def alerts_on(self):
         return self.alerts.enabled()
 

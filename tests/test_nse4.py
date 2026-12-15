@@ -337,6 +337,7 @@ class Live(unittest.TestCase):
         r = self.rows()[-1]
         # 15 Dec 2026: with alerts on, a busy book's break is still checked (15m colour) and alerted
         self.assertEqual((r["reason"], r["candle_colour"]), ("daily loss limit", "green"))
+        self.n.alerts.flush(force=True)                 # 16 Dec 2026: a scan is written at flush
         al = list(csv.DictReader(open(os.path.join(self.b.cfg["data_dir"], "alerts.csv"))))
         self.assertEqual((al[-1]["strategy"], al[-1]["side"], al[-1]["symbol"]), ("1H BREAKOUT", "LONG", "AUSDT"))
 
@@ -413,6 +414,7 @@ class LiveAlerts(unittest.TestCase):
         self.n.alerts.send = sent.append
         end, sig = self.rsi_entry("short")
         self.assertEqual(self.b.book_trades("2H RSI SHORT"), [])
+        self.n.alerts.flush(force=True)                 # 16 Dec 2026: a scan is written at flush
         al = list(csv.DictReader(open(os.path.join(self.b.cfg["data_dir"], "alerts.csv"))))
         a = al[-1]
         self.assertEqual((a["strategy"], a["side"], a["symbol"], a["target"]), ("2H RSI SHORT", "SHORT", "AUSDT", ""))
@@ -449,6 +451,7 @@ class Retired(unittest.TestCase):
         self.assertEqual(self.n.busy("2H RSI SHORT", "AUSDT")[1], "book retired")
         end, sig = self.rsi_entry("short")
         self.assertEqual(self.b.book_trades("2H RSI SHORT"), [])
+        self.n.alerts.flush(force=True)                 # 16 Dec 2026: a scan is written at flush
         al = list(csv.DictReader(open(os.path.join(self.b.cfg["data_dir"], "alerts.csv"))))
         self.assertEqual((al[-1]["strategy"], al[-1]["symbol"]), ("2H RSI SHORT", "AUSDT"))
 
