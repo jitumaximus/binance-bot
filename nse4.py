@@ -50,6 +50,7 @@ from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timedelta
 from zoneinfo import ZoneInfo
 
+import alerts as A
 import retrace4h as X
 import rsi1h as R
 
@@ -62,6 +63,13 @@ BOOKS = (BO_LONG, BO_SHORT, RSI_SHORT, RSI_LONG)
 N_2H = 98                  # 2h candles for RSI(14) (weight 1) and 24 UTC 4h bodies
 N_DIV = 98                 # 5m / 15m candles for the divergence check
 STRATEGY = "nse4"
+# 15 Dec 2026: manual-trading alerts (alerts.py, shared with the fyers-bot): every valid signal of the four books, also
+# when the paper book is busy. Entry = the price now; stop / target as the book sets them; valid 15 min or 0.5% beyond
+# the entry; status followed 24 h (alerts_status.json). Telegram /alerts on|off, /alerts crypto on|off.
+ALERTS_SETTINGS = os.path.expanduser("~/.bot_alerts.json")
+ALERT_VALID_MIN = 15
+ALERT_VALID_MOVE_PCT = 0.005
+ALERT_WATCH_H = 24
 
 
 def load_cfg(env=None):
@@ -244,6 +252,8 @@ class Nse4:
         self.hpool = ThreadPoolExecutor(max_workers=1, thread_name_prefix="nse4-1h")
         self.mpool = ThreadPoolExecutor(max_workers=2, thread_name_prefix="nse4-div")
         self.lock = threading.Lock()
+        self.alerts = A.Alerts(bot.tg.send, bot.cfg["data_dir"], "crypto", ALERTS_SETTINGS, 8)
+        self.alert_seen, self.alert_track_t = set(), 0.0
 
     # ---- books ----
     def ensure_books(self):
@@ -370,7 +380,76 @@ class Nse4:
                            f"No new entries in this book until the next US open.")
 
     # ---- schedule (main loop, every ~2 s) ----
+    def alerts_on(self):
+        return self.alerts.enabled()
+
+    def alert_tick(self, now):
+        """Telegram flush (alerts of one minute go out together) + live status every 15 s from the shared prices."""
+        self.alerts.flush()
+        if now - self.alert_track_t < 15:
+            return
+        self.alert_track_t = now
+        if self.alerts.watched(now):
+            try:
+                self.alerts.track(self.b.all_prices(max_age=10), now=now)
+            except Exception as ex:  # noqa: BLE001
+                log.warning("NSE4 alert status prices: %s", ex)
+
+    def alert(self, book, side, sym, stop_ref, min_stop, trail, now, rank, key, px, detail):
+        """One manual-trading alert (alerts.py). trail None = 1H books: trend-day check (no target on a trend day,
+        else the 2R target). Size = the book's balance x leverage (its sizing before the impact limit). Never raises."""
+        try:
+            if (book, sym, str(key)) in self.alert_seen or not px:
+                return
+            p = self.prods().get(sym)
+            if not p:
+                return
+            tick, c = p["tick"], self.c
+            stop, _, basis = stop_for(side, stop_ref, px, tick, min_stop, c["max_stop_pct"])
+            if (stop >= px) if side == "long" else (stop <= px):
+                return
+            self.alert_seen.add((book, sym, str(key)))
+            if trail is None:
+                try:
+                    td = self.trend_day(sym, side, now, px)
+                except Exception:  # noqa: BLE001
+                    td = None
+                trail = bool(td and td[0])
+            r = abs(px - stop)
+            tp = None if trail else target_for(side, px, r, tick, c["rr"])
+            bal, lev = self.b.book(book)["balance"], c["leverage"]
+            notional = bal * lev
+            mv = ALERT_VALID_MOVE_PCT
+            t = datetime.fromtimestamp(now, IST)
+            self.alerts.add({
+                "id": f"{t:%Y%m%d-%H%M%S}-{sym}-{''.join(w[0] for w in book.split())}", "time": t, "bot": "crypto",
+                "strategy": book, "symbol": sym, "side": side.upper(), "entry": px, "stop": stop, "target": tp,
+                "stop_pct": round(r / px * 100, 2), "size": round(notional, 2),
+                "size_note": f"${notional:,.0f} notional (book ${bal:,.2f} x {lev:g}x) ≈ {notional / px:.4g} "
+                             f"{sym.replace('USDT', '')}",
+                "valid_until": t + timedelta(minutes=ALERT_VALID_MIN), "valid_move_pct": mv * 100,
+                "invalid_above": R.round_tick(px * (1 + mv), tick, "nearest") if side == "long" else None,
+                "invalid_below": R.round_tick(px * (1 - mv), tick, "nearest") if side == "short" else None,
+                "watch_until": t + timedelta(hours=ALERT_WATCH_H), "rank": rank, "detail": (detail or "")[:240]})
+        except Exception as ex:  # noqa: BLE001
+            log.warning("NSE4 alert %s %s: %s", book, sym, ex)
+
+    def alert_rsi(self, sig, rank, now):
+        """2H RSI books: alert only while the entry check passes (price beyond the divergence candle's open)."""
+        if not self.alerts_on():
+            return
+        try:
+            px = self.b.all_prices(max_age=2).get(sig["symbol"]) or 0.0
+        except Exception:  # noqa: BLE001
+            return
+        side = sig["side"]
+        if not px or not (px < sig["div_open"] if side == "short" else px > sig["div_open"]):
+            return
+        self.alert(book_of("rsi", side), side, sig["symbol"], sig["stop_ref"], self.c["rsi_min_stop_pct"], True, now,
+                   rank, sig["div_time"], px, f"2H RSI {sig['rsi2h']:.1f} | {sig['detail']}")
+
     def tick(self, now):
+        self.alert_tick(now)
         self.roll_day(now)
         u = self.st.get("universe") or {}
         day0 = int(now) // P1D * P1D - P1D
@@ -550,6 +629,7 @@ class Nse4:
                     rsi_gap=sig["rsi_gap"], div_candle=ist(sig["div_time"]), ref_candle=ist(sig["ref_time"]),
                     div_candle_open=sig["div_open"], stop_ref=sig["stop_ref"], detail=sig["detail"])
             cand = {"rank": rank}
+            self.alert_rsi(sig, rank, now)
             why = self.enter_rsi(sig, now, cand)
             self.candidate_rsi(sig, book, f"{tf} close", now, cand, why)
         self.b.save_state()
@@ -580,7 +660,8 @@ class Nse4:
             rank[side] += 1
             cand = {"rank": rank[side], "ltp": px}
             busy = self.busy(book, sym)
-            if busy:
+            alerting = self.alerts_on()             # 15 Dec 2026: a busy book still alerts a valid break
+            if busy and not alerting:
                 self.candidate_bo(sym, side, rng, now, cand, busy, colour="not checked")
                 continue
             try:
@@ -601,6 +682,13 @@ class Nse4:
                                    f"{'breakout' if side == 'long' else 'breakdown'}", "15m colour"), colour=colour)
                 continue
             sig.update(symbol=sym, rng=rng, c15_open=o15, ltp=px, vol24h=rng.get("vol24h"), b15=b15)
+            if alerting:
+                self.alert(book, side, sym, sig["stop_ref"], 0.0, None, now, rank[side], rng["to"], px,
+                           f"{'BREAKOUT' if side == 'long' else 'BREAKDOWN'} 1H range {rng['low']:g}-{rng['high']:g} "
+                           f"({rng['pct'] * 100:.2f}%); 15m open {o15:g}, LTP {px:g}")
+            if busy:
+                self.candidate_bo(sym, side, rng, now, cand, busy, colour=colour)
+                continue
             self.ev("NSE4_SIGNAL", book, side, symbol=sym, rank=rank[side], rank_by="highest 24h volume",
                     body_low=rng["low"], body_high=rng["high"], wick_low=rng["wick_low"], wick_high=rng["wick_high"],
                     range_pct=round(rng["pct"] * 100, 3), candle_open=o15, ltp=px, stop_ref=sig["stop_ref"])

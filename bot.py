@@ -3302,8 +3302,11 @@ class Bot:
                 self.tg.send(self.kill_switch())
             elif cmd == "/wildresume" and self.wild:
                 self.tg.send(self.wild.resume())
+            elif cmd == "/alerts":                     # 15 Dec 2026: manual-trading alerts (alerts.py, both bots)
+                import alerts
+                self.tg.send(alerts.command(nse4.ALERTS_SETTINGS, text))
             else:
-                self.tg.send("Commands: /status /summary /pause /resume /killswitch"
+                self.tg.send("Commands: /status /summary /pause /resume /killswitch /alerts"
                              + (" /wildresume" if self.wild else ""))
         self.save_state()
 

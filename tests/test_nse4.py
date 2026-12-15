@@ -332,7 +332,10 @@ class Live(unittest.TestCase):
         self.bo_setup("long")
         self.assertEqual(self.b.book_trades("1H BREAKOUT"), [])
         r = self.rows()[-1]
-        self.assertEqual((r["reason"], r["candle_colour"]), ("daily loss limit", "not checked"))
+        # 15 Dec 2026: with alerts on, a busy book's break is still checked (15m colour) and alerted
+        self.assertEqual((r["reason"], r["candle_colour"]), ("daily loss limit", "green"))
+        al = list(csv.DictReader(open(os.path.join(self.b.cfg["data_dir"], "alerts.csv"))))
+        self.assertEqual((al[-1]["strategy"], al[-1]["side"], al[-1]["symbol"]), ("1H BREAKOUT", "LONG", "AUSDT"))
 
     # ---- 1H BREAKDOWN ----
     def test_breakdown_trend_day_entry_trail(self):
@@ -391,3 +394,30 @@ class Live(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class LiveAlerts(unittest.TestCase):
+    """15 Dec 2026: manual-trading alerts of the four books (alerts.py)."""
+    NSE4_ENABLED = "1"
+    ev = TR.Runner.ev
+    setUp = Live.setUp
+    rsi_entry = Live.rsi_entry
+
+    def test_rsi_signal_alert_even_when_book_full_and_grouped_telegram(self):
+        bk = self.b.book("2H RSI SHORT")
+        bk["us_day"], bk["balance"] = {"start": 100.0}, 40.0         # daily loss limit: no paper trade
+        sent = []
+        self.n.alerts.send = sent.append
+        end, sig = self.rsi_entry("short")
+        self.assertEqual(self.b.book_trades("2H RSI SHORT"), [])
+        al = list(csv.DictReader(open(os.path.join(self.b.cfg["data_dir"], "alerts.csv"))))
+        a = al[-1]
+        self.assertEqual((a["strategy"], a["side"], a["symbol"], a["target"]), ("2H RSI SHORT", "SHORT", "AUSDT", ""))
+        self.assertGreaterEqual(float(a["stop_pct"]), 0.5)          # the RSI minimum stop
+        self.assertLessEqual(float(a["stop_pct"]), 2.0)             # the 2% cap
+        self.assertIn("notional", a["size_note"])
+        self.n.alerts.flush(force=True)
+        self.assertEqual(len(sent), 1)
+        self.assertIn("ALERT 2H RSI SHORT", sent[0])
+        st = __import__("json").load(open(os.path.join(self.b.cfg["data_dir"], "alerts_status.json")))
+        self.assertEqual(st[a["id"]]["status"], "fresh")
