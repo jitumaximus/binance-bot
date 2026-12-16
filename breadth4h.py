@@ -33,6 +33,10 @@ Logs: data/breadth4h/checks.csv (every check), data/breadth4h/signals.csv (every
   trades.csv (one row per finished trade, the half exit, fees and funding included; win / loss counted once),
   events.jsonl BREADTH_ENTRY / BREADTH_PARTIAL / BREADTH_EXIT. State: state.json "breadth4h" + books[BOOK].
 Telegram: entry, half exit, exit, and one message when the gate passes; /bb (status), /bbclose SYMBOL | all.
+Order-book impact (16 Dec 2026, bookimpact.py): at every paper fill (entry, half exit, exit) one 50-level depth
+call; the fill is the worse of the 0.05% assumption and the book's price (stops: of the stop fill and the stop vs the
+book price); each fill in data/breadth4h/fills.csv (book_slip_pct, book_share_pct, slip_10x_pct, exceeds_book,
+slip_used), the trade's in the trades.csv setup text.
 """
 import csv
 import logging
@@ -42,6 +46,7 @@ from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timedelta, timezone
 from zoneinfo import ZoneInfo
 
+import bookimpact as BI
 import wild
 
 log = logging.getLogger("bot")
@@ -52,6 +57,7 @@ H4 = 4 * 3600
 DAY = 86400
 CHECK_COLS = ["check_time_ist", "candle_close_ist", "late_s", "eligible", "long", "long_pct", "short", "short_pct",
               "gate", "breaker", "entries", "note"]
+FILL_COLS = ["time_ist", "symbol", "side", "fill", "reason", "notional", "assumed_price", "fill_price"] + list(BI.FIELDS)
 SIGNAL_COLS = ["check_time_ist", "candle_close_ist", "symbol", "side", "close", "prev20_extreme", "ema200", "atr14",
                "atr_sma50", "qvol_24h", "taken", "reason"]
 
@@ -365,6 +371,9 @@ class Breadth:
 
     # ---- the loop ----
     def tick(self, now):
+        day = BI.summary_due(self.b.state, BOOK, now)       # 16 Dec 2026: the day's book slippage, once a day
+        if day:
+            self.b.tg.send(f"Day summary {day} (New York date) - " + BI.day_line(self.b.state, BOOK, day))
         if self.st["pos"] and now - self._t["px"] >= self.c["price_every_s"]:
             self._t["px"] = now
             try:
@@ -531,14 +540,24 @@ class Breadth:
             if res is None:
                 reasons[x["symbol"]] = why
                 continue
+            bside = "buy" if x["side"] == "LONG" else "sell"
+            imp = BI.book_impact(self.req, x["symbol"], bside, res[1])
+            assumed = entry
+            entry, imp_in = BI.choose(bside, entry, imp)
+            if entry != assumed:                                 # the book's price: size again on it
+                res, why = sizing(eq, entry, D, n, orisk, onot, self.c)
+                if res is None:
+                    reasons[x["symbol"]] = why
+                    continue
             qty, notional, margin, risk = res
-            self.open(x, now, close, entry, px, qty, notional, margin, risk, D, eq)
+            self.log_fill(now, x["symbol"], x["side"], "entry", "", notional, assumed, entry, imp_in)
+            self.open(x, now, close, entry, px, qty, notional, margin, risk, D, eq, imp_in)
             onot += notional
             taken.append(x["symbol"])
             reasons[x["symbol"]] = "taken"
         return taken, reasons
 
-    def open(self, x, now, close, entry, px, qty, notional, margin, risk, D, eq):
+    def open(self, x, now, close, entry, px, qty, notional, margin, risk, D, eq, imp_in=None):
         side, sym = x["side"], x["symbol"]
         stop = entry - D if side == "LONG" else entry + D
         p = {"symbol": sym, "side": side, "signal_close": close, "entry_ts": now, "entry": entry, "ref": px,
@@ -546,7 +565,7 @@ class Breadth:
              "stop": stop, "orig_stop": stop, "liq": liq_price(side, entry, self.c["leverage"], self.c["mmr"]),
              "half": False, "half_at": entry + self.c["half_at"] * D if side == "LONG" else entry - self.c["half_at"] * D,
              "realised": 0.0, "fees": qty * entry * self.c["taker_fee"], "funding": 0.0, "nft": 0, "best_r": 0.0,
-             "atr": x["atr"], "qvol": x["qvol"], "equity_at_entry": eq,
+             "atr": x["atr"], "qvol": x["qvol"], "equity_at_entry": eq, "imp_in": imp_in, "imp_half": None,
              "setup": (f"4h close {x['close']:.6g} {'>' if side == 'LONG' else '<'} 20-candle "
                        f"{'high' if side == 'LONG' else 'low'} {(x['hh'] if side == 'LONG' else x['ll']):.6g}, EMA200 "
                        f"{x['ema']:.6g}, ATR {x['atr']:.6g} > SMA50 {x['atr_sma']:.6g}")}
@@ -557,7 +576,7 @@ class Breadth:
         self.b.tg.send(f"{BOOK} [PAPER] {side} {sym}\n"
                        f"Entry {entry:.6g} | stop {stop:.6g} (1.5 ATR, {D / entry * 100:.2f}%) | half at {p['half_at']:.6g}\n"
                        f"Size ${notional:,.0f} (margin ${margin:,.0f} at {self.c['leverage']:g}x) | risk ${risk:,.2f} "
-                       f"({risk / eq * 100:.2f}% of ${eq:,.0f})\nClose by hand: /bbclose {sym}")
+                       f"({risk / eq * 100:.2f}% of ${eq:,.0f})\n{BI.line(imp_in)}\nClose by hand: /bbclose {sym}")
         log.info("BREADTH ENTRY %s %s @ %.6g qty %.6g notional %.2f stop %.6g", side, sym, entry, qty, notional, stop)
 
     def check_prices(self, now):
@@ -581,7 +600,11 @@ class Breadth:
 
     def partial(self, p, now, px):
         q = p["qty"] / 2
-        ex = fill(p["side"], px, self.c["slip"], opening=False)
+        assumed = fill(p["side"], px, self.c["slip"], opening=False)
+        bside = "sell" if p["side"] == "LONG" else "buy"
+        ex, imp = BI.choose(bside, assumed, BI.book_impact(self.req, p["symbol"], bside, q * px))
+        p["imp_half"] = imp
+        self.log_fill(now, p["symbol"], p["side"], "half", "HALF AT 2.5R", q * px, assumed, ex, imp)
         gross = price_pnl(p["side"], p["entry"], ex, q)
         fee = q * ex * self.c["taker_fee"]
         p["qty_open"] -= q
@@ -596,7 +619,8 @@ class Breadth:
         self.b.event("BREADTH_PARTIAL", book=BOOK, symbol=p["symbol"], side=p["side"].lower(), exit_price=round(ex, 10),
                      qty=round(q, 8), net_pnl_usd=round(gross - fee, 4), reason="HALF AT 2.5R")
         self.b.tg.send(f"{BOOK} [PAPER] HALF EXIT {p['side']} {p['symbol']} at +2.5R\n"
-                       f"Sold half @ {ex:.6g} (entry {p['entry']:.6g}) | +${gross - fee:,.2f} | stop stays {p['stop']:.6g}")
+                       f"{'Sold' if p['side'] == 'LONG' else 'Bought back'} half @ {ex:.6g} (entry {p['entry']:.6g}) | ${gross - fee:+,.2f} | "
+                       f"stop stays {p['stop']:.6g}\n{BI.line(imp)}")
         log.info("BREADTH HALF %s %s @ %.6g +%.4f", p["side"], p["symbol"], ex, gross - fee)
         self.b.save_state()
 
@@ -637,10 +661,17 @@ class Breadth:
         if p not in self.st["pos"]:
             return None
         q = p["qty_open"]
+        imp_out = None
         if reason == "LIQUIDATED":
             gross = -(q * p["entry"] / self.c["leverage"])       # the remaining margin is lost
             fee = 0.0
         else:
+            bside = "sell" if p["side"] == "LONG" else "buy"
+            ref = px or p.get("last") or exit_px
+            assumed = exit_px
+            exit_px, imp_out = BI.choose(bside, exit_px, BI.book_impact(self.req, p["symbol"], bside, q * ref),
+                                         stop=p["stop"] if "STOP" in reason else None)
+            self.log_fill(now, p["symbol"], p["side"], "exit", reason, q * ref, assumed, exit_px, imp_out)
             gross = price_pnl(p["side"], p["entry"], exit_px, q)
             fee = q * exit_px * self.c["taker_fee"]
         entry_fee = p["qty"] * p["entry"] * self.c["taker_fee"]
@@ -653,6 +684,7 @@ class Breadth:
         bk["wins"] = bk.get("wins", 0) + (1 if net > 0 else 0)
         self.st["fees_total"] = round(self.st["fees_total"] + fee + entry_fee, 8)
         pct = net / p["margin"] * 100 if p["margin"] else 0.0
+        p["imp_out"] = imp_out
         self.trades_csv(p, now, reason, exit_px, net + p["fees"] + p["funding"], p["fees"], net, bk["balance"], pct)
         self.b.event("BREADTH_EXIT", book=BOOK, symbol=p["symbol"], side=p["side"].lower(), reason=reason,
                      exit_price=round(exit_px, 10), entry=round(p["entry"], 10), net_pnl_usd=round(net, 4),
@@ -661,7 +693,8 @@ class Breadth:
         self.b.tg.send(f"{BOOK} [PAPER] EXIT {p['side']} {p['symbol']} ({reason})\n"
                        f"Entry {p['entry']:.6g} -> exit {exit_px:.6g}" + (" (half closed earlier)" if p["half"] else "")
                        + f"\nP&L ${net:+,.2f} ({pct:+.2f}% of margin; fees ${p['fees']:.2f}, funding "
-                       f"${-p['funding']:+.4f})\nBalance ${bk['balance']:,.2f}")
+                       f"${-p['funding']:+.4f})\nBalance ${bk['balance']:,.2f}"
+                       + ("" if reason == "LIQUIDATED" else f"\n{BI.line(imp_out)}"))
         log.info("BREADTH EXIT %s %s (%s) @ %.6g net %.4f balance %.2f", p["side"], p["symbol"], reason, exit_px, net,
                  bk["balance"])
         self.b.save_state()
@@ -676,6 +709,14 @@ class Breadth:
             if new:
                 w.writeheader()
             w.writerow(row)
+
+    def log_fill(self, now, sym, side, kind, reason, notional, assumed, price, imp):
+        """one row per paper fill with its order-book impact (data/breadth4h/fills.csv) + the day stats"""
+        BI.record(self.b.state, BOOK, imp, now)
+        self._append("fills.csv", FILL_COLS, {
+            "time_ist": ist(now), "symbol": sym, "side": side, "fill": kind, "reason": reason,
+            "notional": f"{notional:.2f}", "assumed_price": f"{assumed:.8g}", "fill_price": f"{price:.8g}",
+            **BI.cols("", imp)})
 
     def log_check(self, now, close, late, elig, nl, ns, g, breaker_on, taken, note):
         self._append("checks.csv", CHECK_COLS, {
@@ -713,7 +754,9 @@ class Breadth:
                 "strategy_name": BOOK,
                 "setup": (f"{p['setup']} | close {ist(p['signal_close'])} IST | notional ${p['notional']:,.2f}, margin "
                           f"${p['margin']:,.2f}, risk ${p['risk']:,.2f} | final stop {p['stop']:.8g}{half} | fees "
-                          f"${p['fees']:.4f} | funding paid ${p['funding']:+.4f}")}
+                          f"${p['fees']:.4f} | funding paid ${p['funding']:+.4f} | book impact entry: "
+                          f"{BI.text(p.get('imp_in'))}" + (f"; half: {BI.text(p.get('imp_half'))}" if p["half"] else "")
+                          + f"; exit: {BI.text(p.get('imp_out')) or 'none (liquidated)'}")}
         with open(path, "a", newline="") as fh:
             csv.writer(fh).writerow([vals.get(k, "") for k in head])
 
