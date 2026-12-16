@@ -85,7 +85,7 @@ class FakeBot:
 
 def make(cfg=None):
     b = FakeBot()
-    w = W.Wild(b, cfg or W.load_cfg({}))
+    w = W.Wild(b, cfg or W.load_cfg({"WILD_RETIRED": "0"}))   # the running-book tests (retired: Retire below)
     w.ensure_books()
     return b, w
 
@@ -482,3 +482,48 @@ class Rebalance(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class Retire(unittest.TestCase):
+    """16 Dec 2026: retired by default (WILD_RETIRED unset): the first tick closes everything at market, then idle."""
+    def test_default_is_retired(self):
+        self.assertTrue(W.load_cfg({})["retired"])
+
+    def test_first_tick_closes_all_at_market_then_idle(self):
+        b, w = make(W.load_cfg({}))
+        b.data.books = {"AAAUSDT": ([(99.0, 4.0), (98.0, 100.0)], [(101.0, 100.0)]),
+                        "BBBUSDT": ([(9.9, 100.0)], [(10.0, 2.0), (10.2, 100.0)])}
+        b.data.marks = {"AAAUSDT": 99.5, "BBBUSDT": 10.05}
+        w.st["pos"] = {"AAAUSDT": {"qty": 10.0, "avg": 100.0, "since": 0}, "BBBUSDT": {"qty": -5.0, "avg": 10.0, "since": 0}}
+        w.st["fees_total"], w.st["funding_total"] = 1.0, -2.0
+        w.st["day"] = {"key": "2026-12-16", "e0": 1000.0, "fees": 0.0, "funding": 0.0}
+        w.tick(1_797_400_000.0)
+        self.assertEqual(w.st["pos"], {})
+        # long 10 sold into the bids: 4 @ 99 + 6 @ 98 = 984; short 5 bought from the asks: 2 @ 10 + 3 @ 10.2 = 50.6
+        fee = (984.0 + 50.6) * 0.0005 * 1.18
+        real = (984.0 - 1000.0) + (50.0 - 50.6)
+        self.assertAlmostEqual(w.book()["balance"], 1000.0 + real - fee, places=6)
+        r = w.st["retired"]
+        self.assertEqual(r["closed_positions"], 2)
+        self.assertAlmostEqual(r["close_fees"], fee, places=6)
+        self.assertAlmostEqual(r["fees_total"], 1.0 + fee, places=6)
+        self.assertEqual(r["funding_total"], -2.0)
+        self.assertEqual(r["curve"][0]["balance"], 1000.0)
+        self.assertAlmostEqual(r["curve"][-1]["balance"], round(w.book()["balance"], 4))
+        self.assertTrue(w.st["paused"])
+        self.assertEqual(b.sent, [])                                  # no Telegram
+        self.assertEqual(b.events[-1][0], "WILD_RETIRED")
+        with open(os.path.join(w.dir, "orders.csv")) as fh:
+            rows = list(csv.DictReader(fh))
+        self.assertEqual({x["reason"] for x in rows}, {"MANUAL CLOSE (retire)"})
+        with open(os.path.join(w.dir, "daily.csv")) as fh:
+            self.assertEqual(len(list(csv.DictReader(fh))), 1)        # the last (partial) day
+        bal = w.book()["balance"]
+        n = len(b.data.calls)
+        w.tick(1_797_500_000.0)                                       # later ticks: nothing at all
+        w.tick(1_797_600_000.0)
+        self.assertEqual(len(b.data.calls), n)
+        self.assertIsNone(w.job)
+        self.assertEqual(w.book()["balance"], bal)
+        self.assertIn("retired", w.resume())
+        self.assertIn("RETIRED", w.startup_line())
