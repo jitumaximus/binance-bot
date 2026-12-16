@@ -112,6 +112,7 @@ import breakout1h
 import execution
 import ema20
 import fib618
+import funding_flush
 import nse4
 import wild
 import retrace4h
@@ -258,6 +259,8 @@ def make_cfg():
         # WILD SHORT NEUTRAL (wild.py, 11 Dec 2026): one $1,000 market-neutral book, rebalanced daily 00:01 UTC,
         # paper on Binance only; settings WILD_*. Kept out of the per-trade book machinery (state.json "wild").
         "enable_wild": b("WILD_ENABLED", "1"),
+        # 16 Dec 2026: FUNDING FLUSH (funding_flush.py), a $1,000 short-only paper book; settings FLUSH_*
+        "enable_flush": b("FLUSH_ENABLED", "1"),
         "poc_away_pct": f("POC_AWAY_PCT", 2.0),            # top coins (POC_MAJORS)
         "poc_away_other_pct": f("POC_AWAY_OTHER_PCT", 5.0),  # every other coin (stock/ETF tokens use 2%)
         "poc_majors": lst("POC_MAJORS") or [x + ("USDT" if exchange == "binance" else "USD") for x in
@@ -1177,6 +1180,13 @@ class Bot:
                 cfg["enable_wild"] = False
             else:
                 self.wild = wild.Wild(self)
+        self.flush, self.flush_refused = None, ""   # FUNDING FLUSH (funding_flush.py, own $1,000 book, 16 Dec 2026)
+        if cfg.get("enable_flush"):
+            self.flush_refused = rsi1h.refuse_reason(cfg)
+            if self.flush_refused:
+                cfg["enable_flush"] = False
+            else:
+                self.flush = funding_flush.Flush(self)
         self.migrate_trades_header()
 
     def migrate_trades_header(self):
@@ -3136,6 +3146,8 @@ class Bot:
             lines += [""] + self.nse4.status_lines()
         if self.wild:
             lines += [""] + self.wild.status_lines()
+        if self.flush:
+            lines += [""] + self.flush.status_lines()
         if self.bj:
             lines += ["", self.bj.status_text()]
         return "\n".join(x for x in lines if x is not None)
@@ -3302,12 +3314,14 @@ class Bot:
                 self.tg.send(self.kill_switch())
             elif cmd == "/wildresume" and self.wild:
                 self.tg.send(self.wild.resume())
+            elif cmd in ("/ff", "/ffclose") and self.flush:     # 16 Dec 2026: FUNDING FLUSH status / manual close
+                self.tg.send(self.flush.command(text))
             elif cmd == "/alerts":                     # 15 Dec 2026: manual-trading alerts (alerts.py, both bots)
                 import alerts
                 self.tg.send(alerts.command(nse4.ALERTS_SETTINGS, text))
             else:
                 self.tg.send("Commands: /status /summary /pause /resume /killswitch /alerts"
-                             + (" /wildresume" if self.wild else ""))
+                             + (" /wildresume" if self.wild else "") + (" /ff /ffclose" if self.flush else ""))
         self.save_state()
 
     # ---- BOOK JUMP (bookjump.py) ----
@@ -3357,7 +3371,7 @@ class Bot:
             self.rsi1h.ensure_books()                    # $100 each, before init_books (which would fund from POC)
             self.rsi1h.ensure_trades_header()
             self.rsi1h.ensure_cand_header()
-        for st in (self.ema20, self.retrace, self.bo1h, self.fib, self.nse4, self.wild):
+        for st in (self.ema20, self.retrace, self.bo1h, self.fib, self.nse4, self.wild, self.flush):
             if st:
                 st.ensure_books()                        # $100 each ($1,000 WILD), never funded from another book
         if not self.rsi1h and (self.ema20 or self.retrace or self.bo1h or self.fib or self.nse4):
@@ -3415,6 +3429,10 @@ class Bot:
             bj_line += self.wild.startup_line()
         elif self.wild_refused:
             bj_line += f"\n{wild.BOOK}: NOT started - paper mode on Binance only ({self.wild_refused})."
+        if self.flush:
+            bj_line += self.flush.startup_line()
+        elif self.flush_refused:
+            bj_line += f"\n{funding_flush.BOOK}: NOT started - paper mode on Binance only ({self.flush_refused})."
         if os.environ.get("ENABLE_BOOKJUMP", "").strip() == "1" and not c["enable_bookjump"]:
             log.info("ENABLE_BOOKJUMP=1 in .env is ignored: BOOK JUMP is retired (BJ_ENABLED=1 would start it)")
         log.info("Books running: %s%s", ", ".join(self.enabled_books()),
@@ -3490,6 +3508,11 @@ class Bot:
                 self.wild.tick(now)
             except Exception:  # noqa: BLE001
                 log.exception("WILD tick failed")
+        if self.flush:
+            try:
+                self.flush.tick(now)
+            except Exception:  # noqa: BLE001
+                log.exception("FUNDING FLUSH tick failed")
         # shared books (29 Nov 2026): both strategies' signals of this tick run together, highest 24h volume first
         sigs = []
         for st, name in ((self.retrace, "4H RETRACE"), (self.bo1h, "1H BREAKOUT"), (self.fib, "FIB 61.8")):
