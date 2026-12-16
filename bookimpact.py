@@ -54,10 +54,11 @@ def impact_from_depth(depth, side, notional):
     best = float(levels[0][0])
     avg10, _, _ = walk(levels, notional * 10)
     sgn = 1 if side == "buy" else -1                       # slippage is always >= 0: a buy pays up, a sell gets less
+    pos = lambda v: max(0.0, round(v, 4)) + 0.0  # noqa: E731   (float noise at the best level: never -0.000)
     return {"side": side, "notional": notional, "best": best, "avg": avg,
-            "book_slip_pct": round((avg / best - 1) * 100 * sgn, 4),
+            "book_slip_pct": pos((avg / best - 1) * 100 * sgn),
             "book_share_pct": round(share * 100, 2) if share is not None else None,
-            "slip_10x_pct": round((avg10 / best - 1) * 100 * sgn, 4), "exceeds_book": bool(exceeds)}
+            "slip_10x_pct": pos((avg10 / best - 1) * 100 * sgn), "exceeds_book": bool(exceeds)}
 
 
 def book_impact(req, symbol, side, notional):

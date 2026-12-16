@@ -20,6 +20,8 @@ class Helper(unittest.TestCase):
     def test_sell_walks_bids_buy_walks_asks(self):
         s = BI.impact_from_depth(BOOK, "sell", 400)          # all at 100
         self.assertEqual((s["best"], s["avg"], s["book_slip_pct"]), (100.0, 100.0, 0.0))
+        z = BI.impact_from_depth({"bids": [["0.1", "1000000"]]}, "sell", 3.3)   # float noise -> 0.0, never -0.0
+        self.assertEqual(str(z["book_slip_pct"]), "0.0")
         b = BI.impact_from_depth(BOOK, "buy", 1010)          # 505 at 101, 505 at 102
         self.assertEqual(b["best"], 101.0)
         self.assertAlmostEqual(b["avg"], 1010 / (505 / 101 + 505 / 102))
