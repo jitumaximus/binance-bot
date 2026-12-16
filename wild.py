@@ -72,6 +72,10 @@ def load_cfg(env=None):
             return float(d)
     return dict(
         enabled=str(e.get("WILD_ENABLED", "1")).strip().lower() in ("1", "true", "yes", "on"),
+        # 16 Dec 2026: RETIRED (3-year backtest, trading-lab scripts/wild_3yr.py: -54% at 1x, no edge). On the next
+        # tick everything is closed at market ("MANUAL CLOSE (retire)"), then the book stays idle: no rebalance, no
+        # funding, no Telegram. History kept (data/wild/*.csv, state.json wild + wild.retired).
+        retired=str(e.get("WILD_RETIRED", "1")).strip().lower() in ("1", "true", "yes", "on"),
         start_balance=f("WILD_START_BALANCE", 1000), top_n=int(f("WILD_TOP_N", 150)), n_wild=int(f("WILD_N", 30)),
         gross=f("WILD_GROSS_X", 4.5), min_days=int(f("WILD_MIN_DAYS", 15)), vol_days=int(f("WILD_VOL_DAYS", 14)),
         rank_days=int(f("WILD_RANK_DAYS", 7)), min_valid=int(f("WILD_MIN_VALID", 100)),
@@ -321,12 +325,19 @@ class Wild:
 
     def startup_line(self):
         s = self.st
+        if self.c.get("retired"):
+            r = s.get("retired")
+            return (f"\n{BOOK}: RETIRED" + (f" {r['time'][:16]}, final balance ${r['final_balance']:.2f}" if r else
+                                            ": closing every position at market now"))
         return (f"\n{BOOK}: ${self.book()['balance']:.2f} cash, {len([p for p in s['pos'].values() if p['qty']])} "
                 f"positions; rebalance daily 00:01 UTC (05:31 IST), gross {self.c['gross']:g}x, top "
                 f"{self.c['top_n']} long / {self.c['n_wild']} WILD short"
                 + (" - PAUSED (resume with /wildresume)" if s["paused"] else ""))
 
     def status_lines(self):
+        if self.c.get("retired"):
+            r = self.st.get("retired") or {}
+            return [f"{BOOK}: retired {str(r.get('time', ''))[:10]}, final balance ${self.book()['balance']:.2f}"]
         lv = self.st.get("live") or {}
         return [f"{BOOK}: equity ${lv.get('equity', self.book()['balance']):.2f}, gross ${lv.get('gross', 0):.0f}, "
                 f"net ${lv.get('net', 0):+.0f}, {lv.get('longs', 0)} long / {lv.get('shorts', 0)} short"
@@ -401,6 +412,10 @@ class Wild:
     # ---- tick ----
     def tick(self, now):
         s = self.st
+        if self.c.get("retired"):
+            if not s.get("retired") and self.job is None:
+                self.retire(now)
+            return
         if s["orders"]:
             self.work_orders(now)
         if now - self._t["marks"] >= 60:
@@ -876,9 +891,63 @@ class Wild:
         if rows or recs:
             self.b.save_state()
 
+    # ---- retire (16 Dec 2026) ----
+    def retire(self, now, reason="MANUAL CLOSE (retire)"):
+        """Close every position at market (taker walk of the live book, taker fees), after the funding still due;
+        write the last day's daily.csv row and keep the history in state.json wild["retired"]. No Telegram."""
+        s = self.st
+        try:
+            self.apply_funding()
+        except Exception:  # noqa: BLE001
+            log.exception("WILD funding before retire failed")
+        try:
+            self.load_marks()
+        except Exception:  # noqa: BLE001
+            log.exception("WILD marks before retire failed")
+        eq_before = self.equity()
+        fees0 = s["fees_total"]
+        n_open = len([p for p in s["pos"].values() if p["qty"]])
+        s.pop("rebalance", None)
+        self.close_all(now, reason)
+        bk = self.book()
+        bal = round(bk["balance"], 4)
+        self.roll_day(now, bal)
+        s["day"], s["prev_day"] = None, None
+        curve = [{"time": bk.get("since"), "balance": round(bk["start"], 4)}]
+        try:
+            with open(os.path.join(self.dir, "daily.csv"), newline="") as fh:
+                rows = list(csv.DictReader(fh))
+            for r in rows[:-1]:                              # each day closes at the next day's 00:01 UTC rebalance
+                t = datetime.strptime(r["day_utc"], "%Y-%m-%d").replace(tzinfo=timezone.utc) + timedelta(days=1, minutes=1)
+                curve.append({"time": t.astimezone(IST).isoformat(timespec="seconds"), "balance": round(float(r["equity_end"]), 4),
+                              "pnl": round(float(r["pnl"]), 4)})
+            days = [float(r["pnl"]) for r in rows]
+        except Exception:  # noqa: BLE001
+            log.exception("WILD daily.csv read failed")
+            days = []
+        curve.append({"time": datetime.fromtimestamp(now, IST).isoformat(timespec="seconds"), "balance": bal,
+                      "pnl": round(days[-1], 4) if days else None})
+        s["paused"] = True
+        s["retired"] = {"time": datetime.fromtimestamp(now, IST).isoformat(timespec="seconds"), "reason": reason,
+                        "closed_positions": n_open, "equity_before": round(eq_before, 4),
+                        "close_fees": round(s["fees_total"] - fees0, 6), "final_balance": bal,
+                        "fees_total": round(s["fees_total"], 6), "funding_total": round(s["funding_total"], 6),
+                        "days": len(days), "up_days": sum(1 for d in days if d > 0),
+                        "down_days": sum(1 for d in days if d <= 0), "curve": curve}
+        s["live"] = {"ts": int(now), "equity": bal, "upnl": 0.0, "gross": 0.0, "net": 0.0, "longs": 0, "shorts": 0,
+                     "day_start": bal, "day_fees": 0.0, "day_funding": 0.0, "short_list": []}
+        self.b.save_state()
+        self.b.event("WILD_RETIRED", book=BOOK, closed=n_open, balance=bal, fees_total=round(s["fees_total"], 4),
+                     funding_total=round(s["funding_total"], 4))
+        log.info("%s retired: %d positions closed at market, balance $%.2f, fees $%.4f, funding $%+.4f",
+                 BOOK, n_open, bal, s["fees_total"], s["funding_total"])
+        return s["retired"]
+
     # ---- commands ----
     def resume(self):
         s = self.st
+        if self.c.get("retired"):
+            return f"{BOOK} is retired (16 Dec 2026): no more trading."
         if not s["paused"]:
             return f"{BOOK} is not paused."
         s["paused"] = False

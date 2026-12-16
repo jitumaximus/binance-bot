@@ -279,7 +279,7 @@ class StartupLive(unittest.TestCase):
         start = next(m for m in sent if m.startswith("Bot started"))
         self.assertIn("NSE4 books [PAPER]: 1H BREAKOUT, 1H BREAKDOWN, 2H RSI SHORT, 2H RSI LONG - $100 each, 5x", start)
         self.assertNotIn("FIB 61.8", start)
-        self.assertIn("WILD SHORT NEUTRAL: $1000.00 cash, 0 positions; rebalance daily 00:01 UTC", start)
+        self.assertIn("WILD SHORT NEUTRAL: RETIRED", start)                  # retired 16 Dec 2026
         self.assertEqual(b.state["books"]["WILD SHORT NEUTRAL"]["balance"], 1000.0)   # its own book, not in BOOKS
         self.assertNotIn("One position at a time", start)               # the old POC-era lines are left out
         self.assertEqual(sent[-1], "08 Dec 2026 16:00 IST: new books ...")   # the one-line announcement, once
