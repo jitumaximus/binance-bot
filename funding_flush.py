@@ -21,6 +21,8 @@ slippage); liquidation emulated at entry x 1.195 (the full margin is lost, "LIQU
 a settlement -> "SAFETY EXIT" at once. Funding paid should always be 0: it is computed and logged anyway, and a
 non-zero amount is sent to Telegram.
 Costs: taker 0.05% + 18% GST each side + 0.04% slippage each side (~0.19% round trip).
+Order-book impact (16 Dec 2026, bookimpact.py): at every paper fill one 50-level depth call; the fill is the worse of
+the 0.04% assumption and the book's price (stops: of the stop fill and max(stop, book price)); logged per fill.
 Logs: trades.csv (strategy FUNDING FLUSH; synced to trading-lab delta2_logs) and data/funding_flush/trades.csv (the
 full per-trade record); events.jsonl FLUSH_ENTRY / FLUSH_EXIT. State: state.json "flush" (+ books["FUNDING FLUSH"]).
 Telegram: one message at entry, one at exit; /ff (status), /ffclose SYMBOL | all (manual close). Each entry is also a
@@ -33,6 +35,8 @@ import time
 from datetime import datetime, timedelta, timezone
 from zoneinfo import ZoneInfo
 
+import bookimpact as BI
+
 log = logging.getLogger("bot")
 IST = ZoneInfo("Asia/Kolkata")
 BOOK = "FUNDING FLUSH"
@@ -40,7 +44,8 @@ BOOKS = (BOOK,)
 TRADE_COLS = ["symbol", "settlement_time_ist", "interval_h", "funding_rate", "rate_source", "ret_4h_pct",
               "quote_volume_24h", "entry_time_ist", "entry_price", "qty", "notional", "margin", "stop",
               "planned_exit_ist", "exit_time_ist", "exit_price", "exit_reason", "fees", "funding_paid", "pnl_usd",
-              "pnl_pct_margin", "balance_after"]
+              "pnl_pct_margin", "balance_after"] + \
+    ["entry_" + k for k in BI.FIELDS] + ["exit_" + k for k in BI.FIELDS]     # 16 Dec 2026: order-book impact
 
 
 def load_cfg(env=None):
@@ -210,6 +215,9 @@ class Flush:
 
     # ---- the loop ----
     def tick(self, now):
+        day = BI.summary_due(self.b.state, BOOK, now)       # 16 Dec 2026: the day's book slippage, once a day
+        if day:
+            self.b.tg.send(f"Day summary {day} (New York date) - " + BI.day_line(self.b.state, BOOK, day))
         try:
             if now - self._t["info"] >= 3600 or not self.trading:
                 self._t["info"] = now
@@ -325,12 +333,16 @@ class Flush:
             return "skipped: book balance 0"
         entry = px * (1 - self.c["slip"])
         margin, notional, qty = size(bal, entry, self.c)
+        imp = BI.book_impact(self.req, sym, "sell", notional)             # a short entry sells into the bids
+        entry, imp_in = BI.choose("sell", entry, imp)
+        margin, notional, qty = size(bal, entry, self.c)
+        BI.record(self.b.state, BOOK, imp_in, now)
         fee_in = notional * self.c["taker_fee"]
         p = {"symbol": sym, "t": x["t"], "interval_h": round((nft - x["t"]) / 3_600_000, 2), "rate": x["rate"],
              "rate_src": x["src"], "ret_4h": x["ret"], "qvol": x.get("qvol", 0), "entry_ts": now, "entry": entry,
              "last": px, "qty": qty, "notional": notional, "margin": margin, "fee_in": fee_in,
              "stop": entry * (1 + self.c["stop_pct"]), "liq": entry * (1 + self.c["liq_pct"]), "nft": nft,
-             "exit_by": ends, "funding_paid": 0.0}
+             "exit_by": ends, "funding_paid": 0.0, "imp_in": imp_in}
         self.st["pos"].append(p)
         self.b.save_state()
         self.b.event("FLUSH_ENTRY", book=BOOK, symbol=sym, side="short", entry=round(entry, 10), rate=x["rate"],
@@ -341,7 +353,7 @@ class Flush:
                        f" | 4h {x['ret'] * 100:+.1f}%\n"
                        f"Entry {entry:.6g} | size ${notional:,.0f} (margin ${margin:,.0f} x {self.c['leverage']:g}x)\n"
                        f"Stop {p['stop']:.6g} (+{self.c['stop_pct'] * 100:.0f}%) | exit by {ist(ends)[11:16]} IST "
-                       f"(next settlement {ist(nft / 1000)[11:16]})\nClose by hand: /ffclose {sym}")
+                       f"(next settlement {ist(nft / 1000)[11:16]})\n{BI.line(imp_in)}\nClose by hand: /ffclose {sym}")
         self.alert(p, now)
         log.info("FLUSH ENTRY SHORT %s @ %.6g qty %.6g notional %.2f exit by %s", sym, entry, qty, notional, ist(ends))
         return "SHORT"
@@ -410,11 +422,15 @@ class Flush:
         if p not in self.st["pos"]:
             return None
         c = self.c
+        imp_out = None
         if reason == "LIQUIDATED":
             exit_px = p["liq"]
             gross, fees = -p["margin"], p["fee_in"]
         else:
             exit_px = px * (1 + c["slip"])
+            imp = BI.book_impact(self.req, p["symbol"], "buy", p["qty"] * px)   # a short exit buys from the asks
+            exit_px, imp_out = BI.choose("buy", exit_px, imp, stop=p["stop"] if reason == "STOP" else None)
+            BI.record(self.b.state, BOOK, imp_out, now)
             gross, fees = short_pnl(p["entry"], exit_px, p["qty"], c)
         net = gross - fees                                    # funding (if ever) is already in the balance
         bk = self.book()
@@ -431,8 +447,10 @@ class Flush:
                "margin": f"{p['margin']:.2f}", "stop": f"{p['stop']:.8g}", "planned_exit_ist": ist(p["exit_by"]),
                "exit_time_ist": ist(now), "exit_price": f"{exit_px:.8g}", "exit_reason": reason, "fees": f"{fees:.6f}",
                "funding_paid": f"{p['funding_paid']:.6f}", "pnl_usd": f"{net - p['funding_paid']:.4f}",
-               "pnl_pct_margin": f"{pct:.3f}", "balance_after": f"{bk['balance']:.4f}"}
+               "pnl_pct_margin": f"{pct:.3f}", "balance_after": f"{bk['balance']:.4f}",
+               **BI.cols("entry_", p.get("imp_in")), **BI.cols("exit_", imp_out)}
         self.append(row)
+        p["imp_out"] = imp_out
         self.trades_csv(p, now, reason, exit_px, gross, fees, net - p["funding_paid"], bk["balance"], pct)
         self.b.event("FLUSH_EXIT", book=BOOK, symbol=p["symbol"], side="short", reason=reason,
                      exit_price=round(exit_px, 10), entry=round(p["entry"], 10), net_pnl_usd=round(net - p["funding_paid"], 4),
@@ -440,7 +458,8 @@ class Flush:
         self.b.tg.send(f"FUNDING FLUSH [PAPER] EXIT {p['symbol']} ({reason})\n"
                        f"Entry {p['entry']:.6g} -> exit {exit_px:.6g} | P&L ${net - p['funding_paid']:+,.2f} "
                        f"({pct:+.2f}% of margin; fees ${fees:.2f}, funding ${p['funding_paid']:+.4f})\n"
-                       f"Balance ${bk['balance']:,.2f}")
+                       f"Balance ${bk['balance']:,.2f}"
+                       + ("" if reason == "LIQUIDATED" else f"\n{BI.line(imp_out)}"))
         if p["funding_paid"]:
             self.b.tg.send(f"FUNDING FLUSH: funding paid on {p['symbol']} was ${p['funding_paid']:+.4f} (should be 0).")
         log.info("FLUSH EXIT %s (%s) @ %.6g net %.4f balance %.2f", p["symbol"], reason, exit_px, net, bk["balance"])
@@ -451,6 +470,15 @@ class Flush:
     def append(self, row):
         path = os.path.join(self.dir, "trades.csv")
         new = not os.path.exists(path)
+        if not new:                                   # an older header (before the book-impact columns): rewrite it
+            with open(path, newline="") as fh:
+                rd = csv.DictReader(fh)
+                old, rows = rd.fieldnames or [], list(rd)
+            if old != TRADE_COLS:
+                with open(path, "w", newline="") as fh:
+                    w = csv.DictWriter(fh, fieldnames=TRADE_COLS, extrasaction="ignore")
+                    w.writeheader()
+                    w.writerows(rows)
         with open(path, "a", newline="") as fh:
             w = csv.DictWriter(fh, fieldnames=TRADE_COLS)
             if new:
@@ -478,7 +506,8 @@ class Flush:
                 "setup": (f"funding {p['rate'] * 100:.4f}% ({p['rate_src']}) at {ist(p['t'] / 1000)} IST, interval "
                           f"{p['interval_h']:g}h | 4h {p['ret_4h'] * 100:+.2f}% | 24h vol ${p['qvol'] / 1e6:,.0f}M | "
                           f"notional ${p['notional']:,.2f}, margin ${p['margin']:,.2f} | planned exit {ist(p['exit_by'])} "
-                          f"IST | funding paid ${p['funding_paid']:.4f}")}
+                          f"IST | funding paid ${p['funding_paid']:.4f} | book impact entry: {BI.text(p.get('imp_in'))}; "
+                          f"exit: {BI.text(p.get('imp_out')) or 'none (liquidated)'}")}
         with open(path, "a", newline="") as fh:
             csv.writer(fh).writerow([vals.get(k, "") for k in head])
 
