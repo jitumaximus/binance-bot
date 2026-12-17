@@ -271,6 +271,10 @@ class Nse4:
         self.outcomes = A.Outcomes(bot.cfg["data_dir"], lambda side, e, x, q, sym=None: fee * (e + x) * q,
                                    lambda a: float(a.get("size") or 0) / a["entry"] if a.get("entry") else 0.0,
                                    lambda a: a["time_ts"] + ALERT_WATCH_H * 3600, OUTCOME_SLIPS)
+        # 17 Dec 2026: following each alert's would-be trade (1m klines for every alerted coin every 5 min) is OFF by
+        # default: it was most of the bot's CPU on a throttled box. NSE4_ALERT_OUTCOMES=1 switches it back on. Alerts,
+        # their scan and their Telegram messages don't depend on it; alert_outcomes.csv keeps what was recorded.
+        self.outcomes_on = str(os.environ.get("NSE4_ALERT_OUTCOMES", "0")).strip().lower() in ("1", "true", "yes", "on")
         self.opool = ThreadPoolExecutor(max_workers=1, thread_name_prefix="nse4-out")
         self.ojob, self.outcome_t = None, 0.0
         self.retire_closed = False
@@ -420,11 +424,12 @@ class Nse4:
     def alert_tick(self, now):
         """Telegram flush (alerts of one minute go out together) + live status every 15 s from the shared prices."""
         self.alerts.flush()
-        self.outcome_tick(now)
+        if self.outcomes_on:
+            self.outcome_tick(now)
         if now - self.alert_track_t < 15:
             return
         self.alert_track_t = now
-        live = any(r.get("status") == "live" for r in self.outcomes.rows.values())
+        live = self.outcomes_on and any(r.get("status") == "live" for r in self.outcomes.rows.values())
         if self.alerts.watched(now) or live:
             try:
                 px = self.b.all_prices(max_age=10)
