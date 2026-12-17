@@ -264,3 +264,136 @@ class Flow(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class ProfitTrail(unittest.TestCase):
+    """17 Dec 2026: the profit trail (5% start, 5% gap), the PROFIT TRAIL exit, 5 s price checks"""
+    def open_trade(self):
+        b, f = make()
+        Flow.setup_signal(Flow(), b, f)
+        f.tick(T / 1000 + 310)
+        p = f.st["pos"][0]
+        return b, f, p
+
+    def test_rule(self):
+        c = F.load_cfg({})
+        self.assertEqual(F.trail_stop(100.0, 95.1, 115.0, c), (115.0, False))        # 4.9% below: no trail
+        s, on = F.trail_stop(100.0, 95.0, 115.0, c)                                    # exactly 5%: starts
+        self.assertTrue(on)
+        self.assertAlmostEqual(s, 99.75)
+        self.assertEqual(F.trail_stop(100.0, 96.0, 99.75, c)[0], 99.75)               # never up
+        self.assertEqual((c["price_every_s"], c["trail_start"], c["trail_gap"]), (5, 0.05, 0.05))
+
+    def test_no_trail_below_5pct(self):
+        b, f, p = self.open_trade()
+        b.px = {"AAAUSDT": p["entry"] * 0.951}
+        f.check_exits(T / 1000 + 400, minute=False)
+        self.assertFalse(p["trail_on"])
+        self.assertAlmostEqual(p["stop"], p["orig_stop"])
+        self.assertAlmostEqual(p["low"], p["entry"] * 0.951)
+
+    def test_starts_at_5pct_one_message_and_never_up(self):
+        b, f, p = self.open_trade()
+        n0 = len(b.sent)
+        b.px = {"AAAUSDT": p["entry"] * 0.95}
+        f.check_exits(T / 1000 + 400, minute=False)
+        self.assertTrue(p["trail_on"])
+        self.assertAlmostEqual(p["stop"], p["entry"] * 0.95 * 1.05)
+        self.assertEqual(len(b.sent), n0 + 1)
+        self.assertIn("PROFIT TRAIL ON", b.sent[-1])
+        b.px = {"AAAUSDT": p["entry"] * 0.90}                                           # new low: stop down
+        f.check_exits(T / 1000 + 405, minute=False)
+        self.assertAlmostEqual(p["stop"], p["entry"] * 0.90 * 1.05)
+        self.assertEqual(len(b.sent), n0 + 1)                                           # no message per move
+        s = p["stop"]
+        b.px = {"AAAUSDT": p["entry"] * 0.93}                                           # bounce, under the stop
+        f.check_exits(T / 1000 + 410, minute=False)
+        self.assertEqual(p["stop"], s)                                                  # never up
+        self.assertEqual([e[0] for e in b.events].count("FLUSH_TRAIL"), 2)
+        self.assertIn("trail on", f.status_lines()[1])
+
+    def test_restart_keeps_the_trail(self):
+        import json
+        b, f, p = self.open_trade()
+        b.px = {"AAAUSDT": p["entry"] * 0.92}
+        f.check_exits(T / 1000 + 400, minute=False)
+        b.state = json.loads(json.dumps(b.state))
+        f2 = F.Flush(b, F.load_cfg({}))
+        p2 = f2.st["pos"][0]
+        self.assertTrue(p2["trail_on"])
+        self.assertAlmostEqual(p2["stop"], p["entry"] * 0.92 * 1.05)
+        self.assertAlmostEqual(p2["orig_stop"], p["entry"] * 1.15)
+
+    def test_jump_past_the_stop_fills_at_the_worse_price(self):
+        b, f, p = self.open_trade()
+        b.px = {"AAAUSDT": p["entry"] * 0.90}
+        f.check_exits(T / 1000 + 400, minute=False)
+        stop = p["stop"]
+        b.px = {"AAAUSDT": stop * 1.02}                                                 # gaps 2% through the stop
+        f.check_exits(T / 1000 + 405, minute=False)
+        self.assertEqual(f.st["pos"], [])
+        with open(os.path.join(f.dir, "trades.csv")) as fh:
+            r = list(csv.DictReader(fh))[0]
+        self.assertEqual(r["exit_reason"], "PROFIT TRAIL")
+        self.assertAlmostEqual(float(r["exit_price"]), stop * 1.02 * 1.0004, places=6)
+        self.assertAlmostEqual(float(r["orig_stop"]), p["entry"] * 1.15, places=6)
+        self.assertEqual(r["trail"], "on")
+        self.assertGreater(float(r["pnl_usd"]), 0)
+
+    def test_profit_trail_fill_uses_the_book_like_a_stop(self):
+        import bookimpact as BI
+        b, f, p = self.open_trade()
+        b.px = {"AAAUSDT": p["entry"] * 0.90}
+        f.check_exits(T / 1000 + 400, minute=False)
+        stop = p["stop"]
+        inner = b.data
+
+        class D:
+            def request(self, m, path, params=None):
+                if path == "/fapi/v1/depth":
+                    return {"bids": [], "asks": [[str(stop * 1.01), "1e9"]]}            # the book is above the stop
+                return inner.request(m, path, params)
+        b.data = D()
+        b.px = {"AAAUSDT": stop * 1.0001}
+        f.check_exits(T / 1000 + 405, minute=False)
+        with open(os.path.join(f.dir, "trades.csv")) as fh:
+            r = list(csv.DictReader(fh))[0]
+        self.assertEqual((r["exit_reason"], r["exit_slip_used"]), ("PROFIT TRAIL", "book"))
+        self.assertAlmostEqual(float(r["exit_price"]), stop * 1.01, places=6)
+        self.assertIsNotNone(BI)
+
+    def test_untrailed_stop_is_still_STOP(self):
+        b, f, p = self.open_trade()
+        b.px = {"AAAUSDT": p["stop"] * 1.001}
+        f.check_exits(T / 1000 + 400, minute=False)
+        with open(os.path.join(f.dir, "trades.csv")) as fh:
+            self.assertEqual(list(csv.DictReader(fh))[0]["exit_reason"], "STOP")
+
+    def test_time_and_safety_exits_with_trail_on(self):
+        b, f, p = self.open_trade()
+        b.px = {"AAAUSDT": p["entry"] * 0.90}
+        f.check_exits(T / 1000 + 400, minute=False)
+        f.check_exits(T / 1000 + 3605, minute=False)                                    # 60 min still applies
+        with open(os.path.join(f.dir, "trades.csv")) as fh:
+            self.assertEqual(list(csv.DictReader(fh))[0]["exit_reason"], "TIME EXIT (60 min)")
+        b, f, p = self.open_trade()
+        b.px = {"AAAUSDT": p["entry"] * 0.90}
+        p["nft"] = T + 30 * 60_000                                                       # settlement in 30 min
+        p["exit_by"] = (T + 30 * 60_000) / 1000 - 300
+        f.check_exits(T / 1000 + 1500 + 10, minute=False)                               # pre-funding
+        with open(os.path.join(f.dir, "trades.csv")) as fh:
+            self.assertEqual(list(csv.DictReader(fh))[0]["exit_reason"], "PRE-FUNDING EXIT")
+        b, f, p = self.open_trade()
+        b.px = {"AAAUSDT": p["entry"] * 0.90}
+        p["nft"] = T + 30 * 60_000
+        p["exit_by"] = T / 1000 + 10 ** 6
+        f.check_exits((T + 30 * 60_000) / 1000 - 50, minute=False)                       # 50 s before: safety
+        with open(os.path.join(f.dir, "trades.csv")) as fh:
+            self.assertEqual(list(csv.DictReader(fh))[0]["exit_reason"], "SAFETY EXIT")
+
+    def test_price_snapshot_is_fresh(self):
+        b, f, p = self.open_trade()
+        seen = []
+        b.all_prices = lambda max_age=2.0: (seen.append(max_age), b.px)[1]
+        f.check_exits(T / 1000 + 400, minute=False)
+        self.assertEqual(seen, [4.0])
