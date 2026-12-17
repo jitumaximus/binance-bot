@@ -428,6 +428,19 @@ class LiveAlerts(unittest.TestCase):
         self.assertEqual(st[a["id"]]["status"], "fresh")
 
 
+    def test_outcome_tracking_off_by_default(self):
+        """17 Dec 2026: no 1m klines for alert outcomes unless NSE4_ALERT_OUTCOMES=1; alerts still go out"""
+        self.assertFalse(self.n.outcomes_on)
+        calls = []
+        self.n.outcome_tick = lambda now: calls.append(now)
+        self.n.alert_tick(10_000.0)
+        self.n.alert_tick(10_400.0)
+        self.assertEqual(calls, [])
+        self.n.outcomes_on = True
+        self.n.alert_tick(10_800.0)
+        self.assertEqual(len(calls), 1)
+
+
 class Retired(unittest.TestCase):
     """15 Dec 2026: the four books are retired: no paper trades, open ones closed at the next start, alerts go on."""
     NSE4_ENABLED = "1"
