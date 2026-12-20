@@ -31,6 +31,8 @@ Logs: trades.csv (strategy FUNDING FLUSH; synced to trading-lab delta2_logs) and
 full per-trade record); events.jsonl FLUSH_ENTRY / FLUSH_EXIT. State: state.json "flush" (+ books["FUNDING FLUSH"]).
 Telegram: one message at entry, one at exit; /ff (status), /ffclose SYMBOL | all (manual close). Each entry is also a
 crypto alert (alerts.py, the NSE4 alerts instance).
+Pause (20 Dec 2026, FLUSH_PAUSED=1 in .env): no new entries; settlements are still recorded and logged as "paused", open
+trades exit by their normal rules, the balance is kept. FLUSH_PAUSED=0 (or removed) + a restart resumes.
 """
 import csv
 import logging
@@ -70,7 +72,8 @@ def load_cfg(env=None):
         pre_funding_s=int(f("FLUSH_PRE_FUNDING_MIN", 5) * 60), stop_pct=f("FLUSH_STOP_PCT", 0.15),
         liq_pct=f("FLUSH_LIQ_PCT", 0.195), taker_fee=f("FLUSH_TAKER_FEE", 0.0005) * 1.18,
         slip=f("FLUSH_SLIP", 0.0004), price_every_s=f("FLUSH_PRICE_EVERY_S", 5),
-        trail_start=f("FLUSH_TRAIL_START", 0.05), trail_gap=f("FLUSH_TRAIL_GAP", 0.05))
+        trail_start=f("FLUSH_TRAIL_START", 0.05), trail_gap=f("FLUSH_TRAIL_GAP", 0.05),
+        paused=str(e.get("FLUSH_PAUSED", "0")).strip().lower() in ("1", "true", "yes", "on"))
 
 
 # ---------------- pure rules (unit-tested) ----------------
@@ -149,6 +152,7 @@ class Flush:
         st.setdefault("funding_total", 0.0)
         st.setdefault("last_check", None)    # the last T+5 evaluation (for the dashboard)
         st.setdefault("watch", [])           # coins at <= the threshold now (for the dashboard)
+        st["paused"] = bool(self.c.get("paused"))   # 20 Dec 2026: FLUSH_PAUSED=1 -> no new entries
 
     @property
     def st(self):
@@ -171,6 +175,9 @@ class Flush:
             self.b.save_state()
 
     def startup_line(self):
+        if self.c.get("paused"):
+            return (f"\n{BOOK} [PAPER]: PAUSED (FLUSH_PAUSED=1): no new entries; ${self.book()['balance']:.2f}, "
+                    f"{len(self.st['pos'])} open (exit by their normal rules)")
         return (f"\n{BOOK} [PAPER]: ${self.book()['balance']:.2f}, {len(self.st['pos'])} open | short 5 min after a "
                 f"settlement at <= {self.c['rate_th'] * 100:.2f}% funding after a 4h drop below "
                 f"{self.c['ret_cut'] * 100:.0f}% | 24h vol >= ${self.c['min_qvol'] / 1e6:.0f}M | margin "
@@ -180,7 +187,8 @@ class Flush:
     def status_lines(self):
         now = time.time()
         out = [f"{BOOK}: ${self.book()['balance']:.2f} (start ${self.book()['start']:.0f}), {self.book()['trades']} "
-               f"trades, {self.book()['wins']} won, {len(self.st['pos'])} open"]
+               f"trades, {self.book()['wins']} won, {len(self.st['pos'])} open"
+               + (" | PAUSED: no new entries" if self.c.get("paused") else "")]
         for p in self.st["pos"]:
             trail = (f" | trail on, locks {locked_pct(p):+.2f}% (low {p.get('low', p['entry']):.6g})"
                      if p.get("trail_on") else "")
@@ -294,6 +302,16 @@ class Flush:
         if not due:
             return
         cands, checked = [], []
+        if self.c.get("paused"):                             # 20 Dec 2026: no new entries, nothing else changes
+            for k, r in due:
+                done[k] = r["t"]
+                checked.append({"symbol": r["symbol"], "result": "paused: no new entries (FLUSH_PAUSED=1)"})
+            self.st["last_check"] = {"time": datetime.fromtimestamp(now, IST).isoformat(timespec="seconds"),
+                                     "checked": checked[-20:]}
+            for c in checked:
+                log.info("FLUSH %s: %s", c["symbol"], c["result"])
+            self.b.save_state()
+            return
         for k, r in due:
             done[k] = r["t"]
             late = now - (r["t"] / 1000 + self.c["entry_delay_s"])
