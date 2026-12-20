@@ -113,6 +113,7 @@ import execution
 import ema20
 import fib618
 import breadth4h
+import momentum15m
 import funding_flush
 import nse4
 import wild
@@ -264,6 +265,8 @@ def make_cfg():
         "enable_flush": b("FLUSH_ENABLED", "1"),
         # 16 Dec 2026: 4H BREADTH BREAKOUT (breadth4h.py), a $1,000 long/short paper book; settings BREADTH_*
         "enable_breadth": b("BREADTH_ENABLED", "1"),
+        # 19 Dec 2026: MOMENTUM 15M (momentum15m.py), a $1,000 long/short paper book; settings MOM15_*
+        "enable_mom15": b("MOM15_ENABLED", "1"),
         "poc_away_pct": f("POC_AWAY_PCT", 2.0),            # top coins (POC_MAJORS)
         "poc_away_other_pct": f("POC_AWAY_OTHER_PCT", 5.0),  # every other coin (stock/ETF tokens use 2%)
         "poc_majors": lst("POC_MAJORS") or [x + ("USDT" if exchange == "binance" else "USD") for x in
@@ -1197,6 +1200,13 @@ class Bot:
                 cfg["enable_breadth"] = False
             else:
                 self.breadth = breadth4h.Breadth(self)
+        self.mom15, self.mom15_refused = None, ""   # MOMENTUM 15M (momentum15m.py, own $1,000 book, 19 Dec 2026)
+        if cfg.get("enable_mom15"):
+            self.mom15_refused = rsi1h.refuse_reason(cfg)
+            if self.mom15_refused:
+                cfg["enable_mom15"] = False
+            else:
+                self.mom15 = momentum15m.Momentum(self)
         self.migrate_trades_header()
 
     def migrate_trades_header(self):
@@ -3160,6 +3170,8 @@ class Bot:
             lines += [""] + self.flush.status_lines()
         if self.breadth:
             lines += [""] + self.breadth.status_lines()
+        if self.mom15:
+            lines += [""] + self.mom15.status_lines()
         if self.bj:
             lines += ["", self.bj.status_text()]
         return "\n".join(x for x in lines if x is not None)
@@ -3330,12 +3342,15 @@ class Bot:
                 self.tg.send(self.flush.command(text))
             elif cmd in ("/bb", "/bbclose") and self.breadth:   # 16 Dec 2026: 4H BREADTH BREAKOUT status / manual close
                 self.tg.send(self.breadth.command(text))
+            elif cmd in ("/mm", "/mmclose") and self.mom15:     # 19 Dec 2026: MOMENTUM 15M status / manual close
+                self.tg.send(self.mom15.command(text))
             elif cmd == "/alerts":                     # 15 Dec 2026: manual-trading alerts (alerts.py, both bots)
                 import alerts
                 self.tg.send(alerts.command(nse4.ALERTS_SETTINGS, text))
             else:
                 self.tg.send("Commands: /status /summary /pause /resume /killswitch /alerts"
-                             + (" /wildresume" if self.wild else "") + (" /ff /ffclose" if self.flush else "") + (" /bb /bbclose" if self.breadth else ""))
+                             + (" /wildresume" if self.wild else "") + (" /ff /ffclose" if self.flush else "") + (" /bb /bbclose" if self.breadth else "")
+                             + (" /mm /mmclose" if self.mom15 else ""))
         self.save_state()
 
     # ---- BOOK JUMP (bookjump.py) ----
@@ -3385,7 +3400,8 @@ class Bot:
             self.rsi1h.ensure_books()                    # $100 each, before init_books (which would fund from POC)
             self.rsi1h.ensure_trades_header()
             self.rsi1h.ensure_cand_header()
-        for st in (self.ema20, self.retrace, self.bo1h, self.fib, self.nse4, self.wild, self.flush, self.breadth):
+        for st in (self.ema20, self.retrace, self.bo1h, self.fib, self.nse4, self.wild, self.flush, self.breadth,
+                   self.mom15):
             if st:
                 st.ensure_books()                        # $100 each ($1,000 WILD), never funded from another book
         if not self.rsi1h and (self.ema20 or self.retrace or self.bo1h or self.fib or self.nse4):
@@ -3451,6 +3467,10 @@ class Bot:
             bj_line += self.breadth.startup_line()
         elif self.breadth_refused:
             bj_line += f"\n{breadth4h.BOOK}: NOT started - paper mode on Binance only ({self.breadth_refused})."
+        if self.mom15:
+            bj_line += self.mom15.startup_line()
+        elif self.mom15_refused:
+            bj_line += f"\n{momentum15m.BOOK}: NOT started - paper mode on Binance only ({self.mom15_refused})."
         if os.environ.get("ENABLE_BOOKJUMP", "").strip() == "1" and not c["enable_bookjump"]:
             log.info("ENABLE_BOOKJUMP=1 in .env is ignored: BOOK JUMP is retired (BJ_ENABLED=1 would start it)")
         log.info("Books running: %s%s", ", ".join(self.enabled_books()),
@@ -3536,6 +3556,11 @@ class Bot:
                 self.breadth.tick(now)
             except Exception:  # noqa: BLE001
                 log.exception("4H BREADTH tick failed")
+        if self.mom15:
+            try:
+                self.mom15.tick(now)
+            except Exception:  # noqa: BLE001
+                log.exception("MOMENTUM 15M tick failed")
         # shared books (29 Nov 2026): both strategies' signals of this tick run together, highest 24h volume first
         sigs = []
         for st, name in ((self.retrace, "4H RETRACE"), (self.bo1h, "1H BREAKOUT"), (self.fib, "FIB 61.8")):
