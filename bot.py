@@ -261,8 +261,10 @@ def make_cfg():
         # WILD SHORT NEUTRAL (wild.py, 11 Dec 2026): one $1,000 market-neutral book, rebalanced daily 00:01 UTC,
         # paper on Binance only; settings WILD_*. Kept out of the per-trade book machinery (state.json "wild").
         "enable_wild": b("WILD_ENABLED", "1"),
-        # 16 Dec 2026: FUNDING FLUSH (funding_flush.py), a $1,000 short-only paper book; settings FLUSH_*
-        "enable_flush": b("FLUSH_ENABLED", "1"),
+        # 16 Dec 2026: FUNDING FLUSH (funding_flush.py), a $1,000 short-only paper book; settings FLUSH_*.
+        # Retired 20 Dec 2026 (paused 20 Dec, final balance $687.90; archive data/archive/2026-12-20_funding_flush,
+        # tools/retire_book.py): off unless FLUSH_ENABLED=1. Code kept; its book stays in state.json (retired_at).
+        "enable_flush": b("FLUSH_ENABLED", "0"),
         # 16 Dec 2026: 4H BREADTH BREAKOUT (breadth4h.py), a $1,000 long/short paper book; settings BREADTH_*
         "enable_breadth": b("BREADTH_ENABLED", "1"),
         # 19 Dec 2026: MOMENTUM 15M (momentum15m.py), a $1,000 long/short paper book; settings MOM15_*
