@@ -154,6 +154,32 @@ class Flow(unittest.TestCase):
         self.assertIn("funding -0.2000%", t["setup"])
         self.assertIn("EXIT AAAUSDT (TIME EXIT (60 min))", b.sent[-1])
 
+    def test_paused_no_entry_but_open_trade_exits_normally(self):
+        """20 Dec 2026: FLUSH_PAUSED=1 - a full signal is logged as paused, no entry; a trade opened before the
+        pause still exits by its normal rules; the balance is untouched"""
+        b, f = make()
+        self.setup_signal(b, f)
+        f.tick(T / 1000 + 310)
+        self.assertEqual(len(f.st["pos"]), 1)                       # opened before the pause
+        f.c = F.load_cfg({"FLUSH_PAUSED": "1"})                     # the bot restarted with the pause on
+        bal = f.book()["balance"]
+        t2 = T + 3600 * 1000
+        b.data.pi["BBBUSDT"] = (-0.003, t2, 5.0)
+        f.tick(t2 / 1000 - 60)                                      # BBB recorded for the next settlement
+        b.data.pi["BBBUSDT"] = (-0.0001, t2 + 8 * H, 5.0)
+        b.data.fr["BBBUSDT"] = -0.003
+        b.data.kl["BBBUSDT"] = drop_klines(t2, -0.10)
+        b.px = {"AAAUSDT": 1.0, "BBBUSDT": 5.0}
+        f.tick(t2 / 1000 + 310)
+        self.assertEqual([p["symbol"] for p in f.st["pos"]], [])   # AAA left at its 60-min exit, BBB not entered
+        self.assertIn("paused", f.st["last_check"]["checked"][0]["result"])
+        with open(os.path.join(f.dir, "trades.csv")) as fh:
+            r = list(csv.DictReader(fh))
+        self.assertEqual([x["exit_reason"] for x in r], ["TIME EXIT (60 min)"])
+        self.assertAlmostEqual(f.book()["balance"], bal + float(r[0]["pnl_usd"]), places=4)
+        self.assertIn("PAUSED", f.startup_line())
+        self.assertIn("PAUSED", f.status_lines()[0])
+
     def test_no_entry_when_drop_too_small_or_rate_not_settled_deep(self):
         b, f = make()
         self.setup_signal(b, f, ret=-0.03)
