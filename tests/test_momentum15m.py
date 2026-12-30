@@ -1,118 +1,42 @@
-"""19 Dec 2026: MOMENTUM 15M (momentum15m.py). r15 / market median / rel, the stop (3 candles, cap 5%, floor 0.3%),
-the universe (top 100, exclusions), the full check -> capped IOC entry -> stop / 60-min exit path, the cap when price
-ran, slots and one trade per coin, volume order, partial fills, funding, loss <= margin, a late check, a restart with
-an open trade, the logs and the weekly summary. No network."""
+"""30 Dec 2026: MOMENTUM 15M LONG / SHORT (momentum15m.py). The shared signal (r15 / median / rel), each side to its own
+book, market entry walked through the depth, 5% margin x 5x, slots per book, no cooldown, 30-day volume order, the
+stop (3 candles, 0.3-5%), breakeven at +8% (once, never loosened), the 15% trail, the 72 h exit, liquidation, fills
+never better than the stop level, funding at every settlement, the logs, Telegram tags, /mmclose, and
+tools/mom15_split.py (v1 closed at market, archived, renamed). No network."""
 import csv
+import json
 import os
 import sys
-import tempfile
 import unittest
 
-sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+sys.path.insert(0, ROOT)
+sys.path.insert(0, os.path.join(ROOT, "tools"))
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import momentum15m as M  # noqa: E402
+from test_momentum15m_v1 import FakeBot, FakeData, bars, deep_book, CLOSE  # noqa: E402
 
-CLOSE = 1_797_408_000            # a 5m close (16 Dec 2026 08:00 UTC)
 C = M.load_cfg({})
 
 
-def bars(c0=100.0, c_last=100.0, hi=None, lo=None):
-    """4 candles ending at CLOSE: closes c0, c0, c0, c_last (+ the unfinished one)"""
-    out = []
-    for i, c in enumerate((c0, c0, c0, c_last)):
-        t = CLOSE - M.M5 * (4 - i)
-        out.append({"t": t, "o": c0, "h": max(c0, c) * 1.002, "l": min(c0, c) * 0.998, "c": c})
-    if hi is not None:
-        out[-1]["h"] = hi
-    if lo is not None:
-        out[-1]["l"] = lo
-    out.append({"t": CLOSE, "o": c_last, "h": c_last, "l": c_last, "c": c_last})
-    return out
-
-
-class FakeData:
-    def __init__(self):
-        self.kl, self.qv, self.books, self.fr, self.nft = {}, {}, {}, {}, {}
-        self.info = []
-
-    def request(self, method, path, params=None):
-        p = params or {}
-        if path == "/fapi/v1/ticker/24hr":
-            return [{"symbol": s, "quoteVolume": str(v)} for s, v in self.qv.items()]
-        if path == "/fapi/v1/klines":
-            return [[k["t"] * 1000, str(k["o"]), str(k["h"]), str(k["l"]), str(k["c"]), "0", 0, "0"]
-                    for k in self.kl.get(p["symbol"], [])]
-        if path == "/fapi/v1/premiumIndex":
-            return {"symbol": p["symbol"], "nextFundingTime": self.nft.get(p["symbol"], 0)}
-        if path == "/fapi/v1/fundingRate":
-            r = self.fr.get(p["symbol"])
-            return [] if r is None else [{"fundingTime": r[0], "fundingRate": str(r[1]), "markPrice": str(r[2])}]
-        if path == "/fapi/v1/exchangeInfo":
-            return {"symbols": [{"symbol": s, "baseAsset": s[:-4], "contractType": "PERPETUAL", "quoteAsset": "USDT",
-                                 "status": "TRADING", "underlyingType": u,
-                                 "filters": [{"filterType": "PRICE_FILTER", "tickSize": "0.01"},
-                                             {"filterType": "LOT_SIZE", "stepSize": "0.001"},
-                                             {"filterType": "MIN_NOTIONAL", "notional": "5"}]} for s, u in self.info]}
-        raise AssertionError(path)
-
-    def orderbook(self, sym, depth=100):
-        return self.books[sym]
-
-
-def deep_book(px, qty=1000.0, tick=0.01):
-    bids = [(round(px - tick * (i + 1), 2), qty) for i in range(50)]
-    asks = [(round(px + tick * (i + 1), 2), qty) for i in range(50)]
-    return bids, asks
-
-
-class FakeBot:
-    def __init__(self, state=None, data_dir=None):
-        import bot
-        self.cfg = {"data_dir": data_dir or tempfile.mkdtemp()}
-        self.state = state if state is not None else {"books": {}}
-        self.data = FakeData()
-        self.sent, self.events, self.px = [], [], {}
-        self.new_book = bot.Bot.new_book
-        self.tg = type("T", (), {"send": lambda _s, m: self.sent.append(m)})()
-        self.trades_file = os.path.join(self.cfg["data_dir"], "trades.csv")
-        if not os.path.exists(self.trades_file):
-            with open(self.trades_file, "w") as fh:
-                fh.write("open_time_ist,close_time_ist,mode,symbol,side,contracts,entry,stop_loss,take_profit,"
-                         "exit_price,exit_reason,gross_pnl_usd,est_fees_usd,net_pnl_usd,net_pnl_inr,strategy,"
-                         "book_balance_usd,setup,entry_ref,entry_avg,entry_slip_pct,exit_slip_pct,exit_trigger,"
-                         "exit_trigger_slip_pct,pnl_pct_margin,strategy_name\n")
-
-    def event(self, typ, **kw):
-        self.events.append((typ, kw))
-
-    def save_state(self):
-        pass
-
-    def all_prices(self, max_age=2.0):
-        return self.px
-
-    def inr(self, usd):
-        return usd * 85
-
-
-def make(n=60, movers=None):
+def make(n=60, movers=None, qv=None):
     """n flat coins (+0.1% in 15 min) + movers {sym: (last close, hi, lo)}; universe = all of them"""
     b = FakeBot()
     syms = [f"C{i:02d}USDT" for i in range(n)]
     for s in syms:
         b.data.kl[s] = bars(100.0, 100.1)
-        b.data.qv[s] = 1e8
         b.data.books[s] = deep_book(100.1)
     for s, (c, hi, lo) in (movers or {}).items():
         b.data.kl[s] = bars(100.0, c, hi, lo)
-        b.data.qv[s] = 5e8
         b.data.books[s] = deep_book(c)
         syms.append(s)
     b.data.info = [(s, "COIN") for s in syms]
     m = M.Momentum(b, dict(C))
     m.sleep = lambda s: None
     m.load_info()
-    m.load_qvol()
-    m.st["universe"] = {"month": "2026-12", "symbols": syms}
+    q = {s: 1e8 for s in syms}
+    q.update(qv or {})
+    m.st["universe"] = {"month": "2026-12", "symbols": syms, "qvol30": q}
     m.ensure_books()
     return b, m
 
@@ -122,202 +46,328 @@ def rows(m, name):
         return list(csv.DictReader(fh))
 
 
+def bal(b, name):
+    return b.state["books"][name]["balance"]
+
+
 class Rules(unittest.TestCase):
-    def test_r15_median_rel(self):
-        r = {"A": 0.01, "B": 0.0, "C": -0.01, "UP": 0.12, "DN": -0.095}
-        mkt, sigs = M.find_signals(r, 0.10)
-        self.assertAlmostEqual(mkt, 0.0)
-        self.assertEqual([(s, side) for s, side, _, _ in sigs], [("UP", "LONG")])
-        mkt, sigs = M.find_signals({"A": -0.05, "B": -0.05, "C": -0.05, "X": 0.05, "Y": -0.16}, 0.10)
-        self.assertEqual(sorted((s, side) for s, side, _, _ in sigs), [("X", "LONG"), ("Y", "SHORT")])
+    def test_defaults(self):
+        self.assertEqual((C["margin_frac"], C["leverage"], C["max_open"], C["hold_s"]), (0.05, 5, 4, 72 * 3600))
+        self.assertEqual((C["be_at"], C["be_lock"], C["trail"], C["stop_cap"], C["stop_floor"]),
+                         (0.08, 0.002, 0.15, 0.05, 0.003))
+        self.assertLessEqual(C["price_every_s"], 15)
 
-    def test_bars_and_r15(self):
-        bs = M.bars_for(bars(100, 112), CLOSE)
-        self.assertEqual(len(bs), 4)
-        self.assertAlmostEqual(M.r15(bs), 0.12)
-        self.assertIsNone(M.bars_for(bars(100, 112)[1:], CLOSE))          # a candle missing
-
-    def test_stop_cap_floor(self):
-        self.assertEqual(M.stop_for("LONG", 100, 97, 0.05, 0.003)[2], "3 candles")
-        s, pct, basis = M.stop_for("LONG", 100, 90, 0.05, 0.003)
-        self.assertAlmostEqual(s, 95.0)
-        self.assertIn("capped", basis)
-        s, pct, basis = M.stop_for("SHORT", 100, 100.1, 0.05, 0.003)
-        self.assertAlmostEqual(s, 100.3)
-        self.assertIn("floored", basis)
-        s, _, _ = M.stop_for("SHORT", 100, 108, 0.05, 0.003)
-        self.assertAlmostEqual(s, 105.0)
-
-    def test_loss_never_above_margin(self):
-        g, f, net = M.pnl("LONG", 100, 50, 10, C["taker_fee"], margin=200)
-        self.assertEqual(net, -200)
-
-    def test_universe_top_and_exclusions(self):
-        b = FakeBot()
-        b.data.info = [("BTCUSDT", "COIN"), ("USDCUSDT", "COIN"), ("BTCDOMUSDT", "INDEX"), ("PAXGUSDT", "COIN"),
-                       ("XAUUSDT", "COMMODITY"), ("ETHUSDT", "COIN")]
-        m = M.Momentum(b, dict(C))
-        m.load_info()
-        self.assertEqual(sorted(m.prod), ["BTCUSDT", "ETHUSDT"])
+    def test_universe_average_30d_quote_volume(self):
         ms = M.month_start(CLOSE)
-        days = {"A": {ms - 86400: 5.0, ms - 40 * 86400: 999.0}, "B": {ms - 86400: 7.0}, "C": {ms: 100.0}}
+        days = {"A": {ms - 86400: 5.0, ms - 2 * 86400: 7.0, ms - 40 * 86400: 999.0}, "B": {ms - 86400: 7.0},
+                "C": {ms: 100.0}}
+        self.assertEqual(M.avg_volumes(days, ms, 30), {"A": 6.0, "B": 7.0})
         self.assertEqual(M.top_by_volume(days, ms, 2, 30), ["B", "A"])
 
-    def test_week_start(self):
-        ws = M.week_start(CLOSE)                                         # Wed 16 Dec 2026 13:30 IST
-        self.assertEqual(ws.strftime("%a %Y-%m-%d %H:%M"), "Mon 2026-12-14 09:00")
+    def test_breakeven_once_never_loosened_and_trail(self):
+        p = {"side": "LONG", "entry": 100.0, "stop": 95.0, "best": 100.0, "be_at": None}
+        self.assertFalse(M.update_stops(p, 107.9, C, 1))
+        self.assertEqual((p["active_kind"], p["stop"]), ("STOP", 95.0))
+        self.assertTrue(M.update_stops(p, 108.0, C, 2))                   # +8%: stop -> entry +0.2%
+        self.assertAlmostEqual(p["stop"], 100.2)
+        self.assertEqual(p["active_kind"], "BREAKEVEN")
+        self.assertFalse(M.update_stops(p, 101.0, C, 3))                  # once only, stop stays
+        self.assertAlmostEqual(p["stop"], 100.2)
+        M.update_stops(p, 130.0, C, 4)                                    # trail 130 x 0.85 = 110.5 > 100.2
+        self.assertAlmostEqual(p["trail"], 110.5)
+        self.assertEqual((p["active_kind"], round(p["active"], 4)), ("TRAIL", 110.5))
+        M.update_stops(p, 120.0, C, 5)                                    # the best never falls back
+        self.assertAlmostEqual(p["active"], 110.5)
+        s = {"side": "SHORT", "entry": 100.0, "stop": 105.0, "best": 100.0, "be_at": None}
+        self.assertTrue(M.update_stops(s, 92.0, C, 1))
+        self.assertAlmostEqual(s["stop"], 99.8)
+        M.update_stops(s, 80.0, C, 2)                                     # 80 x 1.15 = 92 < 99.8
+        self.assertEqual((s["active_kind"], round(s["active"], 4)), ("TRAIL", 92.0))
+
+    def test_breakeven_never_loosens_a_tighter_stop(self):
+        p = {"side": "LONG", "entry": 100.0, "stop": 101.0, "best": 100.0, "be_at": None}
+        M.update_stops(p, 109.0, C, 1)
+        self.assertEqual(p["stop"], 101.0)
+
+    def test_liquidation_price_and_hit(self):
+        liq = M.R.liq_price("long", 100.0, 5, 0.005)
+        self.assertAlmostEqual(liq, 80.0 / 0.995)
+        self.assertTrue(M.liq_hit("LONG", 80.0, liq))
+        self.assertFalse(M.liq_hit("SHORT", 110.0, M.R.liq_price("short", 100.0, 5, 0.005)))
 
 
 class Flow(unittest.TestCase):
-    def test_long_entry_then_time_exit(self):
-        b, m = make(movers={"UPUSDT": (112.0, 112.5, 99.0)})
+    def test_sides_go_to_their_books_sized_5pct_at_market(self):
+        b, m = make(movers={"UPUSDT": (112.0, 112.5, 99.0), "DNUSDT": (88.0, 100.5, 87.5)})
         m.check(CLOSE + 3, CLOSE)
-        self.assertEqual(len(m.st["pos"]), 1)
-        p = m.st["pos"][0]
-        self.assertEqual((p["symbol"], p["side"]), ("UPUSDT", "LONG"))
-        self.assertAlmostEqual(p["entry"], 112.01)                       # the best ask
-        self.assertLessEqual(p["entry"], 112.0 * 1.001)
-        self.assertAlmostEqual(p["stop"], 106.4, places=2)               # the 3-candle low 99.8 -> capped at 5%
-        self.assertAlmostEqual(p["margin"], 250.0, delta=0.2)
+        self.assertEqual(sorted((p["book"], p["symbol"], p["side"]) for p in m.st["pos"]),
+                         [(M.BOOK_LONG, "UPUSDT", "LONG"), (M.BOOK_SHORT, "DNUSDT", "SHORT")])
+        up = [p for p in m.st["pos"] if p["symbol"] == "UPUSDT"][0]
+        self.assertAlmostEqual(up["entry"], 112.01)                       # the best ask, at market
+        self.assertAlmostEqual(up["margin"], 50.0, delta=0.2)              # 5% of $1,000
+        self.assertAlmostEqual(up["notional"], 250.0, delta=1)            # x 5
+        self.assertAlmostEqual(up["init_stop"], 106.4, places=2)          # 3-candle low 99.8 -> capped at 5%
+        self.assertEqual(up["exit_by"] - up["entry_ts"], 72 * 3600)
+        self.assertTrue(any(s.startswith("[MOM LONG]") for s in b.sent))
+        self.assertTrue(any(s.startswith("[MOM SHORT]") for s in b.sent))
         cand = rows(m, "candidates.csv")
-        self.assertEqual((cand[0]["symbol"], cand[0]["taken"]), ("UPUSDT", "yes"))
-        for k in ("r15_pct", "market_pct", "rel_pct", "stop_pct", "qvol_24h"):
-            self.assertNotEqual(cand[0][k], "")
-        b.px = {"UPUSDT": 113.0}
-        m.check_exits(p["entry_ts"] + 1800)
-        self.assertEqual(len(m.st["pos"]), 1)
-        b.data.books["UPUSDT"] = deep_book(113.0)
-        m.check_exits(p["entry_ts"] + 3600)
-        self.assertEqual(m.st["pos"], [])
-        t = rows(m, "trades.csv")[0]
-        self.assertEqual(t["exit_reason"], "TIME EXIT (60 min)")
-        self.assertAlmostEqual(float(t["exit"]), 112.99)
-        self.assertGreater(float(t["net_pnl"]), 0)
-        self.assertAlmostEqual(float(t["entry_vs_signal_pct"]), 0.01 / 112 * 100, places=4)
-        self.assertEqual(b.state["books"][M.BOOK]["trades"], 1)
-        with open(b.trades_file) as fh:
-            main = list(csv.DictReader(fh))
-        self.assertEqual(main[0]["strategy"], M.BOOK)
-        self.assertNotEqual(main[0]["exit_trigger_slip_pct"], "")
-        self.assertEqual([e for e, _ in b.events], ["MOM_ENTRY", "MOM_EXIT"])
+        self.assertEqual({r["book"] for r in cand}, {M.BOOK_LONG, M.BOOK_SHORT})
 
-    def test_short_stop_exit(self):
+    def test_market_entry_even_after_the_price_ran(self):
+        b, m = make(movers={"UPUSDT": (112.0, 112.5, 99.0)})
+        b.data.books["UPUSDT"] = deep_book(113.0)                          # v1's 0.1% cap would have skipped it
+        m.check(CLOSE + 3, CLOSE)
+        self.assertAlmostEqual(m.st["pos"][0]["entry"], 113.01)
+
+    def test_slots_per_book_volume_order_no_cooldown(self):
+        movers = {f"M{i}USDT": (115.0, 115.5, 99.0) for i in range(6)}
+        movers.update({f"S{i}USDT": (85.0, 100.5, 84.5) for i in range(2)})
+        qv = {s: 1e9 - i * 1e7 for i, s in enumerate(movers)}
+        b, m = make(movers=movers, qv=qv)
+        m.check(CLOSE + 3, CLOSE)
+        self.assertEqual([p["symbol"] for p in m.pos_of(M.BOOK_LONG)], ["M0USDT", "M1USDT", "M2USDT", "M3USDT"])
+        self.assertEqual(len(m.pos_of(M.BOOK_SHORT)), 2)                   # the long book's 4 don't block it
+        reasons = {r["symbol"]: r["reason"] for r in rows(m, "candidates.csv")}
+        self.assertIn("no free slot", reasons["M4USDT"])
+        x = {"book": M.BOOK_LONG, "symbol": "M0USDT", "side": "LONG", "close": 115.0, "r15": .15, "market": 0,
+             "rel": .15, "cstop": 110, "qvol": 1, "candle": CLOSE}
+        p0 = m.pos_of(M.BOOK_LONG)[0]
+        m.close(p0, CLOSE + 10, "MANUAL", 115.0)
+        self.assertEqual(m.enter(dict(x), CLOSE + 11), "")                # re-entered at once, no cooldown
+        self.assertEqual(m.enter(dict(x), CLOSE + 12), "already open in this coin")
+
+    def test_stop_fill_never_better_than_the_level(self):
         b, m = make(movers={"DNUSDT": (88.0, 100.5, 87.5)})
         m.check(CLOSE + 3, CLOSE)
         p = m.st["pos"][0]
-        self.assertEqual(p["side"], "SHORT")
-        self.assertAlmostEqual(p["stop"], round(p["entry"] * 1.05, 2), places=2)   # high 100.5 -> capped at 5%
-        b.px = {"DNUSDT": p["stop"] + 0.01}
-        b.data.books["DNUSDT"] = deep_book(p["stop"] + 0.01)
-        bal0 = b.state["books"][M.BOOK]["balance"]
+        stop = p["init_stop"]
+        b.px = {"DNUSDT": stop}
+        b.data.books["DNUSDT"] = deep_book(stop - 1.0)                     # the asks look better than the stop
+        b0 = bal(b, M.BOOK_SHORT)
         m.check_exits(p["entry_ts"] + 60)
-        t = rows(m, "trades.csv")[0]
+        t = rows(m, "short/trades.csv")[0]
         self.assertEqual(t["exit_reason"], "STOP")
-        self.assertLess(float(t["net_pnl"]), 0)
-        self.assertGreater(float(t["exit_vs_trigger_pct"]), 0)            # bought back above the stop
-        self.assertAlmostEqual(b.state["books"][M.BOOK]["balance"], bal0 + float(t["net_pnl"]), places=3)
+        self.assertAlmostEqual(float(t["exit"]), stop)
+        self.assertAlmostEqual(bal(b, M.BOOK_SHORT), b0 + float(t["net_pnl"]), places=3)
 
-    def test_price_ran_beyond_cap(self):
-        b, m = make(movers={"UPUSDT": (112.0, 112.5, 99.0)})
-        b.data.books["UPUSDT"] = deep_book(112.5)                          # ask 112.51 > cap 112.11
-        m.check(CLOSE + 3, CLOSE)
-        self.assertEqual(m.st["pos"], [])
-        self.assertIn("price ran", rows(m, "candidates.csv")[0]["reason"])
-
-    def test_slots_held_coin_and_volume_order(self):
-        movers = {f"M{i}USDT": (115.0, 115.5, 99.0) for i in range(6)}
-        b, m = make(movers=movers)
-        for i, s in enumerate(movers):
-            b.data.qv[s] = 1e9 - i * 1e7
-        m.load_qvol()
-        m.check(CLOSE + 3, CLOSE)
-        self.assertEqual([p["symbol"] for p in m.st["pos"]], ["M0USDT", "M1USDT", "M2USDT", "M3USDT"])
-        reasons = {r["symbol"]: r["reason"] for r in rows(m, "candidates.csv")}
-        self.assertIn("no free slot", reasons["M4USDT"])
-        m.st["pos"].pop()                                                  # a slot frees, M0 signals again
-        self.assertEqual(m.enter({"symbol": "M0USDT", "side": "LONG", "close": 115.0, "r15": .15, "market": 0,
-                                  "rel": .15, "cstop": 110, "qvol": 1, "candle": CLOSE}, CLOSE + 4),
-                         "already open in this coin")
-
-    def test_partial_fill_on_a_thin_book(self):
-        b, m = make(movers={"UPUSDT": (112.0, 112.5, 99.0)})
-        b.data.books["UPUSDT"] = deep_book(112.0, qty=0.5)                 # 0.5 a level: impact limit binds
+    def test_stop_fill_walks_a_worse_book(self):
+        b, m = make(movers={"DNUSDT": (88.0, 100.5, 87.5)})
         m.check(CLOSE + 3, CLOSE)
         p = m.st["pos"][0]
-        self.assertLess(p["qty"], p["qty_target"])
-        self.assertLess(p["margin"], 250)
-        self.assertEqual(rows(m, "candidates.csv")[0]["taken"], "yes")
+        b.px = {"DNUSDT": p["init_stop"] + 0.5}                            # gapped past the stop
+        b.data.books["DNUSDT"] = deep_book(p["init_stop"] + 0.5)
+        m.check_exits(p["entry_ts"] + 60)
+        t = rows(m, "short/trades.csv")[0]
+        self.assertAlmostEqual(float(t["exit"]), round(p["init_stop"] + 0.51, 2))
+        self.assertGreater(float(t["exit_vs_ref_pct"]), 0)
 
-    def test_late_and_too_few_priced(self):
+    def test_breakeven_then_trail_exit_with_messages(self):
         b, m = make(movers={"UPUSDT": (112.0, 112.5, 99.0)})
-        m.check(CLOSE + 90, CLOSE)
-        self.assertEqual(m.st["pos"], [])
-        self.assertIn("late", m.st["last_check"]["note"])
-        b2, m2 = make(n=10, movers={"UPUSDT": (112.0, 112.5, 99.0)})
-        m2.check(CLOSE + 3, CLOSE)
-        self.assertIn("only", m2.st["last_check"]["note"])
-
-    def test_tick_checks_each_close_once(self):
-        b, m = make(movers={"UPUSDT": (112.0, 112.5, 99.0)})
-        m._t.update(info=CLOSE * 2, qv=CLOSE * 2)
-        m.st["week_sent"] = M.week_start(CLOSE).strftime("%Y-%m-%d")
-        m.tick(CLOSE + 1)                                                  # before the 3 s delay
-        self.assertEqual(m.st["done"], 0)
-        m.tick(CLOSE + 3)
-        m.tick(CLOSE + 10)
-        self.assertEqual(m.st["done"], CLOSE)
-        self.assertEqual(len(rows(m, "checks.csv")), 1)
-
-    def test_funding_while_open(self):
-        b, m = make(movers={"UPUSDT": (112.0, 112.5, 99.0)})
-        nft = (CLOSE + 1200) * 1000
-        b.data.nft["UPUSDT"] = nft
         m.check(CLOSE + 3, CLOSE)
         p = m.st["pos"][0]
-        b.data.fr["UPUSDT"] = (nft, 0.001, 112.0)
-        b.px = {"UPUSDT": 112.0}
-        bal0 = b.state["books"][M.BOOK]["balance"]
-        m.check_exits(CLOSE + 1300)
-        self.assertAlmostEqual(p["funding"], 0.001 * p["qty"] * 112.0)    # a long pays a positive rate
-        self.assertAlmostEqual(b.state["books"][M.BOOK]["balance"], bal0 - p["funding"])
+        e = p["entry"]
+        b.px = {"UPUSDT": e * 1.09}
+        m.check_exits(p["entry_ts"] + 600)
+        self.assertTrue(p["be_at"])
+        self.assertAlmostEqual(p["stop"], e * 1.002)
+        self.assertTrue(any("stop moved to breakeven" in s and s.startswith("[MOM LONG]") for s in b.sent))
+        self.assertIn("MOM_BE", [x for x, _ in b.events])
+        b.px = {"UPUSDT": e * 1.40}
+        m.check_exits(p["entry_ts"] + 1200)
+        trail = e * 1.40 * 0.85
+        b.px = {"UPUSDT": trail - 0.05}
+        b.data.books["UPUSDT"] = deep_book(trail - 0.05)
+        m.check_exits(p["entry_ts"] + 1800)
+        t = rows(m, "long/trades.csv")[0]
+        self.assertEqual(t["exit_reason"], "TRAIL")
+        self.assertNotEqual(t["be_armed_ist"], "")
+        self.assertAlmostEqual(float(t["best_pct"]), 40.0, places=2)
+        self.assertGreater(float(t["net_pnl"]), 0)
+        with open(b.trades_file) as fh:
+            main = list(csv.DictReader(fh))
+        self.assertEqual((main[0]["strategy"], main[0]["exit_reason"]), (M.BOOK_LONG, "TRAIL"))
+
+    def test_breakeven_exit(self):
+        b, m = make(movers={"UPUSDT": (112.0, 112.5, 99.0)})
+        m.check(CLOSE + 3, CLOSE)
+        p = m.st["pos"][0]
+        e = p["entry"]
+        b.px = {"UPUSDT": e * 1.085}
+        m.check_exits(p["entry_ts"] + 60)
+        b.px = {"UPUSDT": e * 1.001}
+        b.data.books["UPUSDT"] = deep_book(e * 1.001)
+        m.check_exits(p["entry_ts"] + 120)
+        self.assertEqual(rows(m, "long/trades.csv")[0]["exit_reason"], "BREAKEVEN")
+
+    def test_time_exit_after_72h(self):
+        b, m = make(movers={"UPUSDT": (112.0, 112.5, 99.0)})
+        m.check(CLOSE + 3, CLOSE)
+        p = m.st["pos"][0]
+        b.px = {"UPUSDT": 113.0}
+        m.check_exits(p["entry_ts"] + 71 * 3600)
+        self.assertEqual(len(m.st["pos"]), 1)
+        b.data.books["UPUSDT"] = deep_book(113.0)
+        m.check_exits(p["entry_ts"] + 72 * 3600)
+        t = rows(m, "long/trades.csv")[0]
+        self.assertEqual(t["exit_reason"], "TIME")
+        self.assertAlmostEqual(float(t["exit"]), 112.99)
+        self.assertAlmostEqual(float(t["hold_h"]), 72.0, places=1)
+
+    def test_liquidated_loses_the_margin(self):
+        b, m = make(movers={"UPUSDT": (112.0, 112.5, 99.0)})
+        m.check(CLOSE + 3, CLOSE)
+        p = m.st["pos"][0]
+        b0 = bal(b, M.BOOK_LONG)
+        b.px = {"UPUSDT": 50.0}                                            # gapped through the stop and liq
+        b.data.books["UPUSDT"] = deep_book(50.0)
+        m.check_exits(p["entry_ts"] + 60)
+        t = rows(m, "long/trades.csv")[0]
+        self.assertEqual(t["exit_reason"], "LIQUIDATED")
+        self.assertAlmostEqual(float(t["net_pnl"]), -p["margin"], places=3)
+        self.assertAlmostEqual(bal(b, M.BOOK_LONG), b0 - p["margin"], places=3)
+
+    def test_funding_every_settlement(self):
+        b, m = make(movers={"DNUSDT": (88.0, 100.5, 87.5)})
+        m.check(CLOSE + 3, CLOSE)
+        p = m.st["pos"][0]
+        t0 = int(p["entry_ts"] * 1000)
+        p["nft"] = t0 + 3600_000
+        recs = [{"fundingTime": t0 + 3600_000, "fundingRate": "-0.001", "markPrice": "88"},
+                {"fundingTime": t0 + 7200_000, "fundingRate": "0.0005", "markPrice": "88"}]
+        data = b.data
+
+        def req(method, path, params=None):
+            if path == "/fapi/v1/fundingRate":
+                return [r for r in recs if params["startTime"] <= r["fundingTime"] <= params["endTime"]]
+            if path == "/fapi/v1/premiumIndex":
+                return {"nextFundingTime": t0 + 10 * 3600_000}
+            return FakeData.request(data, method, path, params)
+        data.request = req
+        b.px = {"DNUSDT": 88.0}
+        b0 = bal(b, M.BOOK_SHORT)
+        m.check_exits(p["entry_ts"] + 7300)                               # both settlements, one call
+        q = p["qty"]
+        paid = 0.001 * q * 88 - 0.0005 * q * 88                           # a short pays a negative rate
+        self.assertAlmostEqual(p["funding"], paid)
+        self.assertEqual(p["n_funding"], 2)
+        self.assertEqual(p["nft"], t0 + 10 * 3600_000)
+        self.assertAlmostEqual(bal(b, M.BOOK_SHORT), b0 - paid)
+        p["f_try"] = 0
+        m.check_exits(p["entry_ts"] + 7400)                               # not counted twice
+        self.assertEqual(p["n_funding"], 2)
+        data.books["DNUSDT"] = deep_book(88.0)
+        b1 = bal(b, M.BOOK_SHORT)
+        m.command("/mmclose DN short")
+        t = rows(m, "short/trades.csv")[0]
+        self.assertAlmostEqual(float(t["funding_usd"]), paid, places=5)
+        self.assertEqual(t["funding_settlements"], "2")
+        self.assertEqual(t["exit_reason"], "MANUAL")
+        self.assertAlmostEqual(bal(b, M.BOOK_SHORT), b1 + float(t["net_pnl"]) + paid, places=3)
 
     def test_restart_keeps_the_trade(self):
         b, m = make(movers={"UPUSDT": (112.0, 112.5, 99.0)})
         m.check(CLOSE + 3, CLOSE)
-        import json
         st = json.loads(json.dumps(b.state))
         b2 = FakeBot(st, b.cfg["data_dir"])
         b2.data = b.data
         m2 = M.Momentum(b2, dict(C))
-        self.assertEqual(len(m2.st["pos"]), 1)
-        b2.px = {"UPUSDT": 50.0}                                           # far through the stop
-        b2.data.books["UPUSDT"] = deep_book(50.0)
-        m2.check_exits(CLOSE + 100)
-        t = rows(m2, "trades.csv")[0]
-        self.assertEqual(t["exit_reason"], "STOP")
-        self.assertGreaterEqual(float(t["net_pnl"]), -float(t["margin"]) - 0.01)
+        self.assertEqual(len(m2.pos_of(M.BOOK_LONG)), 1)
 
-    def test_weekly_summary(self):
+    def test_v1_state_is_kept_aside(self):
+        b = FakeBot({"books": {}, "mom15": {"pos": [], "done": 5}})
+        M.Momentum(b, dict(C))
+        self.assertEqual(b.state["mom15_v1"], {"pos": [], "done": 5})
+        self.assertEqual(b.state["mom15"]["version"], 2)
+
+    def test_mmclose_by_book(self):
+        b, m = make(movers={"UPUSDT": (112.0, 112.5, 99.0), "DNUSDT": (88.0, 100.5, 87.5)})
+        m.check(CLOSE + 3, CLOSE)
+        b.px = {"UPUSDT": 112.0, "DNUSDT": 88.0}
+        self.assertIn("no open position", m.command("/mmclose UP short"))
+        self.assertIn("[MOM LONG] UPUSDT closed", m.command("/mmclose UP long"))
+        self.assertIn("[MOM SHORT] DNUSDT closed", m.command("/mmclose all"))
+        self.assertEqual(m.st["pos"], [])
+
+    def test_weekly_and_stats(self):
         b, m = make(movers={"UPUSDT": (112.0, 112.5, 99.0)})
         m.check(CLOSE + 3, CLOSE)
-        p = m.st["pos"][0]
         b.px = {"UPUSDT": 113.0}
-        m.check_exits(p["entry_ts"] + 3600)
-        exit_ts = p["entry_ts"] + 3600
+        m.command("/mmclose UP")
+        exit_ts = __import__("time").time()
         m.st["week_sent"] = None
-        m.weekly(exit_ts)                                                  # first start: no report
-        self.assertFalse([s for s in b.sent if "week" in s])
+        m.weekly(exit_ts)
         m.weekly(exit_ts + 7 * 86400)
         msg = [s for s in b.sent if "week" in s][0]
-        self.assertIn("1 trades", msg)
-        self.assertIn("Round trip", msg)
+        self.assertIn("[MOM LONG]: 1 trades", msg)
+        self.assertIn("[MOM SHORT]: no trades", msg)
+        s = M.book_stats(rows(m, "long/trades.csv"), 1000.0)
+        self.assertEqual(s["trades"], 1)
 
-    def test_mmclose(self):
-        b, m = make(movers={"UPUSDT": (112.0, 112.5, 99.0)})
-        m.check(CLOSE + 3, CLOSE)
-        b.px = {"UPUSDT": 112.0}
-        self.assertIn("closed", m.command("/mmclose UP"))
-        self.assertEqual(m.st["pos"], [])
+
+class Split(unittest.TestCase):
+    def test_split_closes_archives_renames(self):
+        import mom15_split as S
+        import momentum15m_v1 as V1
+        b = FakeBot()
+        d = b.cfg["data_dir"]
+        b.data.info = [("UPUSDT", "COIN")] + [(f"C{i:02d}USDT", "COIN") for i in range(60)]
+        for i in range(60):
+            b.data.kl[f"C{i:02d}USDT"] = bars(100.0, 100.1)
+            b.data.books[f"C{i:02d}USDT"] = deep_book(100.1)
+        b.data.kl["UPUSDT"] = bars(100.0, 112.0, 112.5, 99.0)
+        b.data.books["UPUSDT"] = deep_book(112.0)
+        v1 = V1.Momentum(b, V1.load_cfg({}))
+        v1.sleep = lambda s: None
+        v1.load_info()
+        v1.st["universe"] = {"month": "2026-12", "symbols": sorted(b.data.kl)}
+        v1.ensure_books()
+        v1.check(CLOSE + 3, CLOSE)
+        self.assertEqual(len(v1.st["pos"]), 1)
+        old_bal = b.state["books"]["MOMENTUM 15M"]["balance"]
+        with open(os.path.join(d, "state.json"), "w") as fh:
+            json.dump(b.state, fh)
+        with open(os.path.join(d, "events.jsonl"), "w") as fh:
+            fh.write("")
+        with open(b.trades_file, newline="") as fh:
+            head = next(csv.reader(fh))
+        with open(b.trades_file, "a", newline="") as fh:                  # an older v1 row + another book's
+            for name in ("MOMENTUM 15M", "4H BREADTH BREAKOUT"):
+                r = {"symbol": "XUSDT", "net_pnl_usd": "1", "net_pnl_inr": "85", "strategy": name,
+                     "strategy_name": name}
+                csv.writer(fh).writerow([r.get(k, "") for k in head])
+        data = b.data
+        data.request = lambda method, path, params=None: (
+            [{"symbol": "UPUSDT", "price": "113"}] if path == "/fapi/v1/ticker/price"
+            else FakeData.request(data, method, path, params))
+        data.books["UPUSDT"] = deep_book(113.0)
+        arch, bk, closed, n, sent = S.split(d, data)
+        self.assertEqual([c[0] for c in closed], ["UPUSDT"])
+        with open(os.path.join(d, "state.json")) as fh:
+            st = json.load(fh)
+        self.assertNotIn("MOMENTUM 15M", st["books"])
+        v = st["books"][S.NEW]
+        self.assertTrue(v["retired_at"])
+        self.assertAlmostEqual(v["balance"], old_bal + closed[0][2], places=4)
+        self.assertEqual(st["mom15_v1"]["pos"], [])
+        self.assertNotIn("mom15", st)
+        self.assertIn("MOMENTUM 15M LONG and MOMENTUM 15M SHORT", st["announce"])
+        self.assertIn("MANUAL CLOSE (reset)", st["announce"])
+        with open(b.trades_file, newline="") as fh:
+            tr = list(csv.DictReader(fh))
+        self.assertEqual([r["strategy"] for r in tr], [S.NEW, "4H BREADTH BREAKOUT", S.NEW])
+        self.assertEqual(tr[-1]["exit_reason"], "MANUAL CLOSE (reset)")
+        self.assertEqual(n, 2)
+        for f in ("state.json", "trades.csv", "book.json", "mom15/trades.csv"):
+            self.assertTrue(os.path.exists(os.path.join(arch, f)), f)
+        with open(os.path.join(d, "events.jsonl")) as fh:
+            ev = [json.loads(x) for x in fh]
+        self.assertEqual((ev[-1]["event"], ev[-1]["reason"]), ("MOM_EXIT", "MANUAL CLOSE (reset)"))
+        b2 = FakeBot(st, d)                                               # the bot's next start: the two new books
+        m = M.Momentum(b2, dict(C))
+        m.ensure_books()
+        self.assertEqual([b2.state["books"][x]["balance"] for x in M.BOOKS], [1000.0, 1000.0])
+        with self.assertRaises(SystemExit):                               # not twice
+            S.split(d, data)
 
 
 if __name__ == "__main__":

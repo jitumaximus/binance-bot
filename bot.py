@@ -268,6 +268,8 @@ def make_cfg():
         # 16 Dec 2026: 4H BREADTH BREAKOUT (breadth4h.py), a $1,000 long/short paper book; settings BREADTH_*
         "enable_breadth": b("BREADTH_ENABLED", "1"),
         # 19 Dec 2026: MOMENTUM 15M (momentum15m.py), a $1,000 long/short paper book; settings MOM15_*
+        # 30 Dec 2026: split into MOMENTUM 15M LONG + MOMENTUM 15M SHORT ($1,000 each, 72 h hold, breakeven + trail);
+        # the old book retired as "MOMENTUM 15M v1 (60-min exit)" (tools/mom15_split.py)
         "enable_mom15": b("MOM15_ENABLED", "1"),
         "poc_away_pct": f("POC_AWAY_PCT", 2.0),            # top coins (POC_MAJORS)
         "poc_away_other_pct": f("POC_AWAY_OTHER_PCT", 5.0),  # every other coin (stock/ETF tokens use 2%)
@@ -1202,7 +1204,7 @@ class Bot:
                 cfg["enable_breadth"] = False
             else:
                 self.breadth = breadth4h.Breadth(self)
-        self.mom15, self.mom15_refused = None, ""   # MOMENTUM 15M (momentum15m.py, own $1,000 book, 19 Dec 2026)
+        self.mom15, self.mom15_refused = None, ""   # MOMENTUM 15M LONG / SHORT (momentum15m.py, 30 Dec 2026)
         if cfg.get("enable_mom15"):
             self.mom15_refused = rsi1h.refuse_reason(cfg)
             if self.mom15_refused:
@@ -3344,7 +3346,7 @@ class Bot:
                 self.tg.send(self.flush.command(text))
             elif cmd in ("/bb", "/bbclose") and self.breadth:   # 16 Dec 2026: 4H BREADTH BREAKOUT status / manual close
                 self.tg.send(self.breadth.command(text))
-            elif cmd in ("/mm", "/mmclose") and self.mom15:     # 19 Dec 2026: MOMENTUM 15M status / manual close
+            elif cmd in ("/mm", "/mmclose") and self.mom15:     # MOMENTUM 15M LONG / SHORT status / manual close
                 self.tg.send(self.mom15.command(text))
             elif cmd == "/alerts":                     # 15 Dec 2026: manual-trading alerts (alerts.py, both bots)
                 import alerts
@@ -3472,7 +3474,7 @@ class Bot:
         if self.mom15:
             bj_line += self.mom15.startup_line()
         elif self.mom15_refused:
-            bj_line += f"\n{momentum15m.BOOK}: NOT started - paper mode on Binance only ({self.mom15_refused})."
+            bj_line += f"\nMOMENTUM 15M LONG / SHORT: NOT started - paper mode on Binance only ({self.mom15_refused})."
         if os.environ.get("ENABLE_BOOKJUMP", "").strip() == "1" and not c["enable_bookjump"]:
             log.info("ENABLE_BOOKJUMP=1 in .env is ignored: BOOK JUMP is retired (BJ_ENABLED=1 would start it)")
         log.info("Books running: %s%s", ", ".join(self.enabled_books()),
