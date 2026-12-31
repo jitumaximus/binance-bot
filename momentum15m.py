@@ -63,6 +63,10 @@ BOOKS = (BOOK_LONG, BOOK_SHORT)
 SIDE_BOOK = {"LONG": BOOK_LONG, "SHORT": BOOK_SHORT}
 TAG = {BOOK_LONG: "[MOM LONG]", BOOK_SHORT: "[MOM SHORT]"}
 SUB = {BOOK_LONG: "long", BOOK_SHORT: "short"}
+OTHER = {BOOK_LONG: BOOK_SHORT, BOOK_SHORT: BOOK_LONG}
+NY = ZoneInfo("America/New_York")                       # the bot's day summary follows the New York date
+HELD = "held by other momentum book"                     # 31 Dec 2026: one coin, one momentum book at a time
+BOTH = "signals for both books on the same candle"
 V1_BOOK = "MOMENTUM 15M v1 (60-min exit)"
 M5 = 300
 DAY = 86400
@@ -472,6 +476,10 @@ class Momentum:
             self.weekly(now)
         except Exception:  # noqa: BLE001
             log.exception("MOM15 weekly summary failed")
+        try:
+            self.daily(now)
+        except Exception:  # noqa: BLE001
+            log.exception("MOM15 day summary failed")
 
     def scan(self, close):
         """the signal at a close, nothing opened: (coins priced, market median, [(symbol, side, r15, rel, bars)],
@@ -508,12 +516,19 @@ class Momentum:
             return self.log_check(now, close, time.time() - close, priced, None, 0, 0,
                                   f"only {priced} coins priced: skipped")
         sigs.sort(key=lambda x: (-self.qvol30(x[0]), x[0]))
+        sides = {}
+        for s_, side_, *_ in sigs:
+            sides.setdefault(s_, set()).add(side_)
         taken = 0
         for sym, side, r15v, rel, bs in sigs:
             cand = {"book": SIDE_BOOK[side], "symbol": sym, "side": side, "close": bs[-1]["c"], "r15": r15v,
                     "market": mkt, "rel": rel, "cstop": candle_stop(side, bs), "qvol": self.qvol30(sym),
                     "candle": close}
-            why = self.enter(cand, time.time())
+            if len(sides[sym]) > 1:                           # can't happen (one rel per coin): take neither
+                why = BOTH
+                self.skip(cand, BOTH, "")
+            else:
+                why = self.enter(cand, time.time())
             taken += not why
             self.log_cand(time.time(), cand, why)
         note = (f"median {mkt * 100:+.2f}%, {len(sigs)} signal{'s' if len(sigs) != 1 else ''}, {taken} taken"
@@ -526,6 +541,10 @@ class Momentum:
         mine = self.pos_of(name)
         if any(p["symbol"] == sym for p in mine):
             return "already open in this coin"
+        held = [p for p in self.pos_of(OTHER[name]) if p["symbol"] == sym]
+        if held:                                              # no hedge against the other book; no slot used
+            self.skip(x, HELD, datetime.fromtimestamp(held[0]["entry_ts"], IST).isoformat(timespec="seconds"))
+            return HELD
         if len(mine) >= c["max_open"]:
             return f"no free slot ({c['max_open']} open)"
         p = self.prod.get(sym)
@@ -596,6 +615,40 @@ class Momentum:
         log.info("MOM15 ENTRY %s %s %s @ %.6g qty %.6g (signal %.6g, %+.3f%%) stop %.6g", name, side, sym, entry, qty,
                  x["close"], sig_slip, stop)
         return ""
+
+    def skip(self, x, reason, other_entry):
+        """MOM_SKIP: log only (no Telegram); counted per book per New York day for the day summary"""
+        name = x["book"]
+        self.b.event("MOM_SKIP", book=name, symbol=x["symbol"], side=x["side"].lower(), rel_pct=round(x["rel"] * 100, 3),
+                     reason=reason, other_book=OTHER[name], other_entry_ist=other_entry)
+        log.info("MOM15 SKIP %s %s %s rel %+.2f%%: %s", name, x["side"], x["symbol"], x["rel"] * 100, reason)
+        sk = self.st.setdefault("skips", {})
+        day = datetime.now(NY).strftime("%Y-%m-%d")
+        sk.setdefault(day, {}).setdefault(name, 0)
+        sk[day][name] += 1
+        for d in sorted(sk)[:-14]:                            # keep two weeks of daily counts
+            sk.pop(d)
+        tot = self.st.setdefault("skips_total", {})
+        tot[name] = tot.get(name, 0) + 1
+
+    def report_lines(self, day=None):
+        """day summary lines (bot.report): one per book; day = New York date, None = since the split"""
+        out = []
+        for name in BOOKS:
+            bk = self.book(name)
+            if day:
+                rows = [r for r in self._read(os.path.join(SUB[name], "trades.csv"))
+                        if r.get("exit_time_ist") and datetime.strptime(r["exit_time_ist"], "%Y-%m-%d %H:%M:%S")
+                        .replace(tzinfo=IST).astimezone(NY).strftime("%Y-%m-%d") == day]
+                net = sum(float(r.get("net_pnl") or 0) for r in rows)
+                n_sk = (self.st.get("skips") or {}).get(day, {}).get(name, 0)
+                extra = f"{len(rows)} trades | P&L ${net:+.2f}"
+            else:
+                n_sk = (self.st.get("skips_total") or {}).get(name, 0)
+                extra = f"{bk['trades']} trades, {bk['wins']} wins | P&L ${bk['balance'] - bk['start']:+.2f}"
+            out.append(f"{name}: {extra} | balance ${bk['balance']:.2f} | {len(self.pos_of(name))} open | "
+                       f"skipped {n_sk} (coin held by the other book)")
+        return out
 
     def check_exits(self, now):
         px_all = self.b.all_prices(max_age=max(1.0, self.c["price_every_s"] - 1))
@@ -734,6 +787,18 @@ class Momentum:
                  net, bk["balance"])
         self.b.save_state()
         return net
+
+    # ---- day summary (31 Dec 2026), sent with the bot's own at the New York date change ----
+    def daily(self, now):
+        today = datetime.fromtimestamp(now, NY).strftime("%Y-%m-%d")
+        prev = self.st.get("day_sent")
+        if prev == today:
+            return
+        self.st["day_sent"] = today
+        self.b.save_state()
+        if prev:
+            self.b.tg.send(f"MOMENTUM 15M day summary {prev} (New York date)\n" + "\n".join(
+                f"{TAG[n]} {x}" for n, x in zip(BOOKS, self.report_lines(prev))))
 
     # ---- weekly report ----
     def weekly(self, now):

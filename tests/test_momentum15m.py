@@ -136,6 +136,66 @@ class Flow(unittest.TestCase):
         self.assertEqual(m.enter(dict(x), CLOSE + 11), "")                # re-entered at once, no cooldown
         self.assertEqual(m.enter(dict(x), CLOSE + 12), "already open in this coin")
 
+    def test_coin_held_by_the_other_book_is_skipped_no_slot_used(self):
+        b, m = make(movers={"UPUSDT": (112.0, 112.5, 99.0)})
+        m.check(CLOSE + 3, CLOSE)
+        self.assertEqual([p["book"] for p in m.st["pos"]], [M.BOOK_LONG])
+        held = m.st["pos"][0]
+        # next candle: UP crashes (short signal) while the long is open, DN also signals short
+        b.data.kl["UPUSDT"] = bars(112.0, 98.0, 112.5, 97.5)
+        b.data.books["UPUSDT"] = deep_book(98.0)
+        b.data.kl["DNUSDT"] = bars(100.0, 88.0, 100.5, 87.5)
+        b.data.books["DNUSDT"] = deep_book(88.0)
+        b.data.info.append(("DNUSDT", "COIN"))
+        m.load_info()
+        m.st["universe"]["symbols"].append("DNUSDT")
+        m.st["universe"]["qvol30"].update({"UPUSDT": 2e9, "DNUSDT": 1e7})   # UP ranks first
+        m.c["max_open"] = 1                                                # one short slot: DN must still get it
+        b.sent.clear()
+        m.check(CLOSE + 303, CLOSE + 300)
+        self.assertEqual(sorted((p["book"], p["symbol"]) for p in m.st["pos"]),
+                         [(M.BOOK_LONG, "UPUSDT"), (M.BOOK_SHORT, "DNUSDT")])
+        self.assertIs(m.st["pos"][0], held)                                # the long is untouched
+        sk = [kw for e, kw in b.events if e == "MOM_SKIP"]
+        self.assertEqual(len(sk), 1)
+        self.assertEqual((sk[0]["book"], sk[0]["symbol"], sk[0]["side"], sk[0]["reason"], sk[0]["other_book"]),
+                         (M.BOOK_SHORT, "UPUSDT", "short", M.HELD, M.BOOK_LONG))
+        self.assertLess(sk[0]["rel_pct"], -10)
+        self.assertTrue(sk[0]["other_entry_ist"])
+        self.assertFalse(any("UPUSDT" in t and "SHORT" in t for t in b.sent))     # no Telegram for a skip
+        r = {(x["book"], x["symbol"]): x["reason"] for x in rows(m, "candidates.csv")}
+        self.assertEqual(r[(M.BOOK_SHORT, "UPUSDT")], M.HELD)
+        lines = m.report_lines()
+        self.assertIn("skipped 1", lines[1])
+        self.assertIn("skipped 0", lines[0])
+        day = M.datetime.now(M.NY).strftime("%Y-%m-%d")
+        self.assertIn("skipped 1", m.report_lines(day)[1])
+        m.st["day_sent"] = "2000-01-01"                                    # the date changes: summary of that day
+        m.st["skips"]["2000-01-01"] = {M.BOOK_SHORT: 2}
+        m.daily(M.time.time())
+        msg = b.sent[-1]
+        self.assertTrue(msg.startswith("MOMENTUM 15M day summary 2000-01-01"))
+        self.assertIn("[MOM SHORT] MOMENTUM 15M SHORT: 0 trades | P&L $+0.00", msg)
+        self.assertIn("skipped 2 (coin held by the other book)", msg)
+        self.assertEqual(m.st["day_sent"], day)
+        # once the long is closed the coin is free at once
+        m.close(held, CLOSE + 400, "MANUAL", 98.0)
+        x = {"book": M.BOOK_SHORT, "symbol": "UPUSDT", "side": "SHORT", "close": 98.0, "r15": -.13, "market": 0,
+             "rel": -.13, "cstop": 112.5, "qvol": 1, "candle": CLOSE}
+        m.c["max_open"] = 4
+        self.assertEqual(m.enter(dict(x), CLOSE + 401), "")
+
+    def test_both_sides_same_candle_take_neither(self):
+        b, m = make(movers={"UPUSDT": (112.0, 112.5, 99.0)})
+        orig = M.find_signals
+        M.find_signals = lambda r, th: (lambda mk, sg: (mk, sg + [(s, "SHORT", x, rel) for s, _, x, rel in sg]))(*orig(r, th))
+        try:
+            m.check(CLOSE + 3, CLOSE)
+        finally:
+            M.find_signals = orig
+        self.assertEqual(m.st["pos"], [])
+        self.assertEqual([kw["reason"] for e, kw in b.events if e == "MOM_SKIP"], [M.BOTH, M.BOTH])
+
     def test_stop_fill_never_better_than_the_level(self):
         b, m = make(movers={"DNUSDT": (88.0, 100.5, 87.5)})
         m.check(CLOSE + 3, CLOSE)
